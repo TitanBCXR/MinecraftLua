@@ -1,10 +1,10 @@
 --[[
   lib/oiltech_quarry.lua  -  Quarry state machine + pose (testable)
-  Titan-Version: 1.2.0
+  Titan-Version: 1.3.0
 ]]
 
 local quarry = {}
-quarry.VERSION = "1.2.0"
+quarry.VERSION = "1.3.0"
 quarry.NO_PROGRESS_LIMIT = 12
 
 quarry.FUEL_NAMES = {
@@ -116,6 +116,143 @@ function quarry.atHome(pose)
   return quarry.atHomePosition(pose) and pose.f == 0
 end
 
+function quarry.isHomeCell(x, y, z)
+  return x == 0 and y == 0 and z == 0
+end
+
+function quarry.isInteriorCell(job, x, y, z)
+  if x < 0 or x >= job.width then return false end
+  if z < 1 or z > job.length then return false end
+  if y < 0 or y >= job.depth then return false end
+  return true
+end
+
+function quarry.isAllowedFoot(job, x, y, z)
+  if quarry.isHomeCell(x, y, z) then return true end
+  return quarry.isInteriorCell(job, x, y, z)
+end
+
+function quarry.markDirty(ctx)
+  if ctx then ctx._dirty = true; ctx.job._dirty = true end
+end
+
+function quarry.stepCost(ax, ay, az, bx, by, bz)
+  return math.abs(ax - bx) + math.abs(ay - by) + math.abs(az - bz)
+end
+
+--- Waypoints: home via (0,*,1)->(0,0,0); quarry via (0,0,1)->(0,ty,1)->(tx,ty,tz).
+function quarry.nextWaypoint(job, pose, tx, ty, tz, mode)
+  tx, ty, tz = tx or 0, ty or 0, tz or 0
+  if mode == "home" then
+    if quarry.isHomeCell(pose.x, pose.y, pose.z) then return nil end
+    if pose.x ~= 0 or pose.z ~= 1 then return 0, pose.y, 1 end
+    if pose.y > 0 then return 0, pose.y - 1, 1 end
+    if pose.z ~= 0 then return 0, 0, 0 end
+    return nil
+  end
+  if quarry.isHomeCell(tx, ty, tz) then
+    return quarry.nextWaypoint(job, pose, 0, 0, 0, "home")
+  end
+  if quarry.isHomeCell(pose.x, pose.y, pose.z) then
+    return 0, 0, 1
+  end
+  if pose.y ~= ty then
+    if pose.x ~= 0 or pose.z ~= 1 then return 0, pose.y, 1 end
+    if pose.y < ty then return 0, pose.y + 1, 1 end
+    return 0, pose.y - 1, 1
+  end
+  if pose.x ~= tx or pose.z ~= tz then return tx, ty, tz end
+  return nil
+end
+
+function quarry.fuelToReach(job, pose, tx, ty, tz, margin)
+  local p = { x = pose.x, y = pose.y, z = pose.z }
+  local n, guard = 0, 0
+  while guard < 4096 do
+    guard = guard + 1
+    local wx, wy, wz = quarry.nextWaypoint(job, p, tx, ty, tz, "to")
+    if not wx then break end
+    n = n + quarry.stepCost(p.x, p.y, p.z, wx, wy, wz)
+    p.x, p.y, p.z = wx, wy, wz
+  end
+  return n + (tonumber(margin) or 10)
+end
+
+function quarry.fuelToReachHome(job, pose, margin)
+  return quarry.fuelToReach(job, pose, 0, 0, 0, margin)
+end
+
+function quarry.boundsStop(ctx, kind, x, y, z)
+  if ctx.onBoundsViolation then ctx.onBoundsViolation(kind, x, y, z) end
+  return false
+end
+
+function quarry.travelStep(ctx, t, pose, tx, ty, tz, canBreak, mode)
+  local job = ctx.job
+  mode = mode or "to"
+  local wx, wy, wz = quarry.nextWaypoint(job, pose, tx, ty, tz, mode)
+  if not wx then return true end
+  if not quarry.isAllowedFoot(job, wx, wy, wz) then
+    return quarry.boundsStop(ctx, "move", wx, wy, wz)
+  end
+  ctx._allowHomeZ = quarry.isHomeCell(wx, wy, wz)
+  if quarry.isHomeCell(pose.x, pose.y, pose.z) and wx == 0 and wz == 1 then
+    if pose.f ~= 0 then
+      if not quarry.faceStep(ctx, pose, 0, t) then return false end
+      quarry.markDirty(ctx)
+      return quarry.travelStep(ctx, t, pose, tx, ty, tz, canBreak, mode)
+    end
+    local ok, _ = quarry.digFrontChecked(t, pose, canBreak)
+    if not ok then return false end
+    if not quarry.poseForward(ctx, t, pose) then return false end
+    quarry.markDirty(ctx)
+    return true
+  end
+  if wx == pose.x and wy == pose.y and wz == pose.z then return true end
+  local ok = quarry.moveToward(ctx, t, pose, wx, wy, wz, canBreak)
+  if ok then quarry.markDirty(ctx) end
+  return ok
+end
+
+function quarry.burnCarriedFuel(t)
+  if not t or not t.select then return end
+  for slot = 1, 16 do
+    t.select(slot)
+    if t.refuel then
+      while t.refuel(1) do end
+    end
+  end
+  t.select(1)
+end
+
+function quarry.inventoryHasFuel(t)
+  if not t or not t.getItemDetail then return false end
+  for slot = 1, 16 do
+    local d = t.getItemDetail(slot)
+    if d and quarry.isFuelItem(d.name) and (t.getItemCount(slot) or 0) > 0 then
+      return true
+    end
+  end
+  return false
+end
+
+function quarry.tryFinishResume(ctx)
+  local job, pose = ctx.job, ctx.job.pose
+  if not quarry.coverageComplete(job) or not quarry.atHomePosition(pose) then return end
+  if job.phase == "finish_done" or job.phase == "finish_dump" then return end
+  if job.phase == "finish_refuel" then
+    if pose.f ~= 0 then
+      job.phase = "finish_home"
+      quarry.markDirty(ctx)
+    end
+    return
+  end
+  if (job.phase == "finish_home" or job.phase == "finish") and pose.f == 0 then
+    job.phase = "finish_dump"
+    quarry.markDirty(ctx)
+  end
+end
+
 --------------------------------------------------------------------------------
 -- Intent journal
 --------------------------------------------------------------------------------
@@ -127,14 +264,12 @@ function quarry.journalBefore(ctx, pending)
     poseBefore = quarry.poseSnapshot(job.pose),
     phase = job.phase,
   }
-  if ctx.onJournal then ctx.onJournal("before", job)
-  elseif ctx.onSave then ctx.onSave(job) end
+  if ctx.onJournal then ctx.onJournal("before", job) end
 end
 
 function quarry.journalAfter(ctx)
   ctx.job.intent = nil
-  if ctx.onJournal then ctx.onJournal("after", ctx.job)
-  elseif ctx.onSave then ctx.onSave(ctx.job) end
+  if ctx.onJournal then ctx.onJournal("after", ctx.job) end
 end
 
 function quarry.wrapAction(ctx, pending, fn)
@@ -142,15 +277,6 @@ function quarry.wrapAction(ctx, pending, fn)
   local ok = fn()
   if ok then quarry.journalAfter(ctx) end
   return ok
-end
-
-function quarry.resolveGpsFacing(ctx)
-  if ctx.gpsFacing then return ctx.gpsFacing() end
-  if gps and peripheral and peripheral.find then
-    local ok, x, y, z = pcall(function() return gps.locate(2, false) end)
-    if ok and x and ctx.probeFacing then return ctx.probeFacing(x, y, z) end
-  end
-  return nil
 end
 
 function quarry.resolveJournal(ctx)
@@ -165,26 +291,19 @@ function quarry.resolveJournal(ctx)
       quarry.restorePose(pose, intent.poseBefore)
       quarry.applyMoveDelta(pose, intent.pending)
       job.intent = nil
-      if ctx.onSave then ctx.onSave(job) end
+      quarry.markDirty(ctx)
       return true
     end
     if fuel == intent.fuelBefore then
       quarry.restorePose(pose, intent.poseBefore)
       job.intent = nil
-      if ctx.onSave then ctx.onSave(job) end
+      quarry.markDirty(ctx)
       return true
     end
     return false, "position uncertain - re-home the turtle"
   end
 
   if quarry.TURN_PENDING[intent.pending] then
-    local f = quarry.resolveGpsFacing(ctx)
-    if f then
-      pose.f = f
-      job.intent = nil
-      if ctx.onSave then ctx.onSave(job) end
-      return true
-    end
     return false, "position uncertain - re-home the turtle"
   end
 
@@ -311,7 +430,8 @@ function quarry.digFrontChecked(t, pose, canBreak)
   return true
 end
 
-function quarry.digDownChecked(t, pose, canBreak)
+function quarry.digDownChecked(t, pose, canBreak, job)
+  if job and quarry.atHomePosition(pose) then return false, "home" end
   if t.detectDown and t.detectDown() then
     local ok, data = false, nil
     if t.inspectDown then ok, data = t.inspectDown() end
@@ -335,10 +455,14 @@ end
 
 function quarry.moveToward(ctx, t, pose, tx, ty, tz, canBreak)
   canBreak = canBreak or function() return true end
-  if ctx then ctx._allowHomeZ = (tx == 0 and ty == pose.y and tz == 0) end
+  local job = ctx and ctx.job
+  if job and not quarry.isAllowedFoot(job, tx, ty, tz) then
+    return quarry.boundsStop(ctx, "move_target", tx, ty, tz)
+  end
+  if ctx then ctx._allowHomeZ = quarry.isHomeCell(tx, ty, tz) end
   if pose.y > ty then return quarry.poseUp(ctx, t, pose) end
   if pose.y < ty then
-    local ok, _ = quarry.digDownChecked(t, pose, canBreak)
+    local ok, _ = quarry.digDownChecked(t, pose, canBreak, job)
     if not ok then return false end
     return quarry.poseDown(ctx, t, pose)
   end
@@ -385,16 +509,25 @@ function quarry.dumpBehind(ctx, t, pose)
   quarry.faceTo(ctx, pose, 0, t)
 end
 
-function quarry.refuelLeft(ctx, t, pose)
+function quarry.refuelLeft(ctx, t, pose, required)
+  local before = ctx.fuelLevel and ctx.fuelLevel() or 0
   quarry.poseTurnLeft(ctx, t, pose)
+  local sucked = false
   for _ = 1, 16 do
-    if t.suck(8) then break end
+    if t.suck and t.suck(8) then sucked = true end
   end
+  local fueled = false
   for slot = 1, 16 do
     t.select(slot)
-    if t.refuel and t.refuel(1) then end
+    if t.refuel and t.refuel(1) then fueled = true end
   end
   quarry.poseTurnRight(ctx, t, pose)
+  quarry.burnCarriedFuel(t)
+  local after = ctx.fuelLevel and ctx.fuelLevel() or 0
+  if required and after <= before and not sucked and not fueled and not quarry.inventoryHasFuel(t) then
+    return false, "no fuel in chest"
+  end
+  return true
 end
 
 function quarry.rowEndX(job)
@@ -437,8 +570,16 @@ function quarry.layerAllBedrock(world, job, layer)
   return true
 end
 
+function quarry.wholeLayerBedrock(ctx, job, layer)
+  if ctx.world then return quarry.layerAllBedrock(ctx.world, job, layer) end
+  if job.bedrockLayers and job.bedrockLayers[layer] then return true end
+  return false
+end
+
 function quarry.checkProgress(ctx, pose, job)
-  local key = (job.phase or "") .. ":" .. pose.x .. "," .. pose.y .. "," .. pose.z .. "," .. pose.f
+  local ph = job.phase or ""
+  if ph:find("^finish_", 1) or ph:find("^service_", 1) then return true end
+  local key = pose.x .. "," .. pose.y .. "," .. pose.z .. ":" .. (job.cellsDone or 0)
   if ctx._progressKey == key then
     ctx._progressStall = (ctx._progressStall or 0) + 1
   else
@@ -451,16 +592,16 @@ function quarry.checkProgress(ctx, pose, job)
   return true
 end
 
-function quarry.checkFuelHome(ctx, pose, margin)
+function quarry.checkFuelHome(ctx, pose, margin, t)
   if not ctx.fuelLevel or not ctx._headingHome then return true end
+  if t then quarry.burnCarriedFuel(t) end
   local fuel = ctx.fuelLevel()
   if fuel == 999999 then return true end
-  local ot = ctx.oiltech
-  local need = ot and ot.fuelReserveNeeded(pose, margin or 40, 1) or 0
+  local need = quarry.fuelToReachHome(ctx.job, pose, 0)
   if fuel <= 0 then
     return false, ("out of fuel at %d,%d,%d"):format(pose.x, pose.y, pose.z)
   end
-  if ctx._headingHome and need > 0 and fuel < need then
+  if fuel < need then
     return false, ("out of fuel at %d,%d,%d"):format(pose.x, pose.y, pose.z)
   end
   return true
@@ -475,7 +616,10 @@ function quarry.engineTick(ctx)
   local canBreak, world = ctx.canBreak, ctx.world
 
   local function save()
+    if not ctx._dirty and not job._dirty then return end
     job.stepIndex = (job.stepIndex or 0) + 1
+    ctx._dirty = false
+    job._dirty = false
     if ctx.onSave then ctx.onSave(job) end
   end
 
@@ -496,11 +640,19 @@ function quarry.engineTick(ctx)
     return stop(rerr or "stuck", "turtle_stuck")
   end
 
+  if ctx._lastPhase ~= job.phase then
+    ctx._lastPhase = job.phase
+    ctx._progressKey = nil
+    ctx._progressStall = 0
+  end
+
   local pok, perr = quarry.checkProgress(ctx, pose, job)
   if not pok then
     print(perr)
     return stop("stuck", "turtle_stuck")
   end
+
+  quarry.tryFinishResume(ctx)
 
   if ctx.fuelLevel and ctx.fuelLevel() <= 0 and not ctx.inService then
     return stop(("out of fuel at %d,%d,%d"):format(pose.x, pose.y, pose.z), "turtle_stuck")
@@ -513,6 +665,7 @@ function quarry.engineTick(ctx)
     }
     job.service = true
     job.phase = "service_home"
+    quarry.markDirty(ctx)
     return true
   end
 
@@ -520,36 +673,38 @@ function quarry.engineTick(ctx)
     ctx._headingHome = true
     if job.phase == "service_home" then
       if not quarry.atHomePosition(pose) then
-        local fok, ferr = quarry.checkFuelHome(ctx, pose, ctx.homeMargin)
+        local fok, ferr = quarry.checkFuelHome(ctx, pose, ctx.homeMargin, t)
         if not fok then return stop(ferr, "turtle_stuck") end
-        if not quarry.moveToward(ctx, t, pose, 0, 0, 0, canBreak) then
+        if not quarry.travelStep(ctx, t, pose, 0, 0, 0, canBreak, "home") then
           return stop("stuck", "turtle_stuck")
         end
-        save(); return true
+        quarry.markDirty(ctx); save(); return true
       end
       if pose.f ~= 0 then
         if not quarry.faceStep(ctx, pose, 0, t) then return stop("stuck", "turtle_stuck") end
         save(); return true
       end
       ctx._headingHome = false
-      save(); job.phase = "service_dump"; return true
+      quarry.markDirty(ctx); save(); job.phase = "service_dump"; return true
     elseif job.phase == "service_dump" then
-      quarry.dumpBehind(ctx, t, pose); save(); job.phase = "service_refuel"; return true
+      quarry.dumpBehind(ctx, t, pose); quarry.markDirty(ctx); save(); job.phase = "service_refuel"; return true
     elseif job.phase == "service_refuel" then
-      quarry.refuelLeft(ctx, t, pose); save(); job.phase = "service_return"; return true
+      local rok, rerr = quarry.refuelLeft(ctx, t, pose, true)
+      if not rok then return stop(rerr, "turtle_stuck") end
+      quarry.markDirty(ctx); save(); job.phase = "service_return"; return true
     elseif job.phase == "service_return" then
       local r = job.resume
       if not r or not r.pose then
         job.service = false
         job.resume = nil
-        save()
+        quarry.markDirty(ctx); save()
         return true
       end
       if pose.x ~= r.pose.x or pose.z ~= r.pose.z or pose.y ~= r.pose.y then
-        if not quarry.moveToward(ctx, t, pose, r.pose.x, r.pose.y, r.pose.z, canBreak) then
+        if not quarry.travelStep(ctx, t, pose, r.pose.x, r.pose.y, r.pose.z, canBreak, "to") then
           return stop("stuck", "turtle_stuck")
         end
-        save(); return true
+        quarry.markDirty(ctx); save(); return true
       end
       if pose.f ~= r.pose.f then
         if not quarry.faceStep(ctx, pose, r.pose.f, t) then return stop("stuck", "turtle_stuck") end
@@ -559,7 +714,7 @@ function quarry.engineTick(ctx)
         r.layer, r.row, r.col, r.dirX, r.phase
       job.service = false
       job.resume = nil
-      save()
+      quarry.markDirty(ctx); save()
       return true
     end
   end
@@ -568,23 +723,27 @@ function quarry.engineTick(ctx)
   if job.phase == "finish_home" then
     ctx._headingHome = true
     if not quarry.atHomePosition(pose) then
-      local fok, ferr = quarry.checkFuelHome(ctx, pose, ctx.homeMargin)
+      local fok, ferr = quarry.checkFuelHome(ctx, pose, ctx.homeMargin, t)
       if not fok then return stop(ferr, "turtle_stuck") end
-      if not quarry.moveToward(ctx, t, pose, 0, 0, 0, canBreak) then return stop("stuck", "turtle_stuck") end
-      save(); return true
+      if not quarry.travelStep(ctx, t, pose, 0, 0, 0, canBreak, "home") then
+        return stop("stuck", "turtle_stuck")
+      end
+      quarry.markDirty(ctx); save(); return true
     end
     if pose.f ~= 0 then
       if not quarry.faceStep(ctx, pose, 0, t) then return stop("stuck", "turtle_stuck") end
       save(); return true
     end
     ctx._headingHome = false
-    save(); job.phase = "finish_dump"; return true
+    quarry.markDirty(ctx); save(); job.phase = "finish_dump"; return true
   end
   if job.phase == "finish_dump" then
-    quarry.dumpBehind(ctx, t, pose); save(); job.phase = "finish_refuel"; return true
+    quarry.dumpBehind(ctx, t, pose); quarry.markDirty(ctx); save(); job.phase = "finish_refuel"; return true
   end
   if job.phase == "finish_refuel" then
-    quarry.refuelLeft(ctx, t, pose); save(); job.phase = "finish_done"; return true
+    local rok, rerr = quarry.refuelLeft(ctx, t, pose, false)
+    if not rok then return stop(rerr, "turtle_stuck") end
+    quarry.markDirty(ctx); save(); job.phase = "finish_done"; return true
   end
   if job.phase == "finish_done" then
     if not quarry.coverageComplete(job) then
@@ -598,10 +757,12 @@ function quarry.engineTick(ctx)
   if job.phase == "bedrock_home" then
     ctx._headingHome = true
     if not quarry.atHomePosition(pose) then
-      local fok, ferr = quarry.checkFuelHome(ctx, pose, ctx.homeMargin)
+      local fok, ferr = quarry.checkFuelHome(ctx, pose, ctx.homeMargin, t)
       if not fok then return stop(ferr, "turtle_stuck") end
-      if not quarry.moveToward(ctx, t, pose, 0, 0, 0, canBreak) then return stop("stuck", "turtle_stuck") end
-      save(); return true
+      if not quarry.travelStep(ctx, t, pose, 0, 0, 0, canBreak, "home") then
+        return stop("stuck", "turtle_stuck")
+      end
+      quarry.markDirty(ctx); save(); return true
     end
     if pose.f ~= 0 then
       if not quarry.faceStep(ctx, pose, 0, t) then return stop("stuck", "turtle_stuck") end
@@ -609,7 +770,7 @@ function quarry.engineTick(ctx)
     end
     ctx._headingHome = false
     quarry.dumpBehind(ctx, t, pose)
-    save()
+    quarry.markDirty(ctx); save()
     return stop("bedrock", "bedrock")
   end
 
@@ -620,8 +781,8 @@ function quarry.engineTick(ctx)
         save(); return true
       end
       if pose.z < 1 then
-        if not quarry.digFrontChecked(t, pose, canBreak) then save(); return true end
-        if quarry.poseForward(ctx, t, pose) then save() end
+        if not quarry.digFrontChecked(t, pose, canBreak) then return true end
+        if quarry.poseForward(ctx, t, pose) then quarry.markDirty(ctx); save() end
         return true
       end
     end
@@ -629,17 +790,14 @@ function quarry.engineTick(ctx)
   end
 
   if job.phase == "descend_layer" then
-    if world and quarry.layerAllBedrock(world, job, job.layer) then
-      job.phase = "bedrock_home"
-      save()
-      return true
+    if quarry.wholeLayerBedrock(ctx, job, job.layer) then
+      quarry.markDirty(ctx); job.phase = "bedrock_home"; save(); return true
     end
-    if not quarry.digDownChecked(t, pose, canBreak) then
+    if not quarry.digDownChecked(t, pose, canBreak, job) then
       return stop("stuck", "turtle_stuck")
     end
     if quarry.poseDown(ctx, t, pose) then
-      save()
-      job.phase = "to_cell"
+      quarry.markDirty(ctx); save(); job.phase = "to_cell"
     end
     return true
   end
@@ -649,10 +807,10 @@ function quarry.engineTick(ctx)
     if targetZ < 1 then return stop("stuck", "turtle_stuck") end
     local endX = quarry.rowEndX(job)
     if pose.x ~= endX or pose.y ~= job.layer then
-      if not quarry.moveToward(ctx, t, pose, endX, job.layer, pose.z, canBreak) then
+      if not quarry.travelStep(ctx, t, pose, endX, job.layer, pose.z, canBreak, "to") then
         return stop("stuck", "turtle_stuck")
       end
-      save(); return true
+      quarry.markDirty(ctx); save(); return true
     end
     if pose.z < targetZ then
       if pose.f ~= 0 then
@@ -672,17 +830,17 @@ function quarry.engineTick(ctx)
       if not quarry.faceStep(ctx, pose, rowFace, t) then return stop("stuck", "turtle_stuck") end
       save(); return true
     end
-    save(); job.phase = "to_cell"; return true
+    quarry.markDirty(ctx); save(); job.phase = "to_cell"; return true
   end
 
   if job.phase == "to_cell" then
     local cx, cz, layer, wz, wy = quarry.targetCell(job)
     if pose.x ~= cx or pose.z ~= wz or pose.y ~= layer then
       if wz < 1 then return stop("stuck", "turtle_stuck") end
-      if not quarry.moveToward(ctx, t, pose, cx, layer, wz, canBreak) then
+      if not quarry.travelStep(ctx, t, pose, cx, layer, wz, canBreak, "to") then
         return stop("stuck", "turtle_stuck")
       end
-      save()
+      quarry.markDirty(ctx); save()
       return true
     end
     job.phase = "mine_cell"
@@ -695,28 +853,31 @@ function quarry.engineTick(ctx)
     end
     for _ = 1, 24 do
       if not (t.detectDown and t.detectDown()) then break end
-      local ok, reason = quarry.digDownChecked(t, pose, canBreak)
+      local ok, reason = quarry.digDownChecked(t, pose, canBreak, job)
       if not ok then break end
     end
-    local ok, reason = quarry.digDownChecked(t, pose, canBreak)
+    local ok, reason = quarry.digDownChecked(t, pose, canBreak, job)
     if not ok then
       if reason == "bedrock" then
         job.skipped[quarry.cellKey(cx, cz, layer)] = true
         job.cellsDone = job.cellsDone + 1
+        quarry.markDirty(ctx)
         if ctx.onCellDug then ctx.onCellDug(cx, cz, layer, true) end
         quarry.advanceCursor(job)
         if job.phase ~= "finish" and job.phase ~= "descend_layer" and job.phase ~= "turning_row" then
           job.phase = "to_cell"
         end
-        save()
+        quarry.markDirty(ctx); save()
         return true
       end
+      if reason == "home" then return stop("stuck", "turtle_stuck") end
       return stop("stuck", "turtle_stuck")
     end
     if world and world.markDug then world:markDug(cx, cz, layer) end
     job.coverage[quarry.cellKey(cx, cz, layer)] = true
     if ctx.onCellDug then ctx.onCellDug(cx, cz, layer, false) end
     job.cellsDone = job.cellsDone + 1
+    quarry.markDirty(ctx)
     quarry.advanceCursor(job)
     if job.phase ~= "finish" and job.phase ~= "descend_layer" and job.phase ~= "turning_row" then
       job.phase = "to_cell"

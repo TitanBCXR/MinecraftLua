@@ -61,6 +61,8 @@ Type `64 plastic` (count + fuzzy name). Reports partial fills.
 
 **Commands:** `quarry <W> <L> <D>`, `continue`, `clearjob`. Progress in `oiltech_quarry_job.cfg`.
 
+**Resume / position:** If the turtle is stopped mid-turn (after a crash or fuel hitch), the job records intent but does **not** guess facing from GPS — run `continue` only after you have re-homed the turtle at `(0,0,0)` facing `+z`, or clear the job and start over. Kill mid-move is resumed from fuel burn; kills during a turn stop with `position uncertain - re-home the turtle`.
+
 ### 5. Orders ledger
 
 **Config:** `title`, `currency`. Orders in `oiltech_orders.cfg`.

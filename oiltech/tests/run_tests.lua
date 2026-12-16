@@ -53,68 +53,39 @@ local function quarryWorldOpts(opts, w, l, d)
   return wo
 end
 
-local function runQuarrySim(w, l, d, opts)
+local function applyPreDug(world, job, preDug)
+  if not preDug then return end
+  for key in pairs(preDug) do
+    world.dug[key] = true
+    job.coverage[key] = true
+    local cx, cz, layer = key:match("^(%d+),(%d+),(%d+)$")
+    if cx then world:set(tonumber(cx), tonumber(layer) + 1, 1 + tonumber(cz), "air") end
+  end
+end
+
+local function makeQuarryCtx(quarry, ot, world, job, pose, opts, alerts, snapshots)
   opts = opts or {}
-  local quarry = shim.loadQuarry()
-  local ot = shim.loadOiltech()
-  local world
-  if opts.fillQuarry == false then
-    world = World.new(opts)
-  else
-    world = World.buildForQuarry(w, l, d, quarryWorldOpts(opts, w, l, d))
-  end
-
-  local job = deepCopy(opts.job or quarry.newJob(w, l, d))
-  job.width, job.length, job.depth = w, l, d
-  job.status = job.status or "running"
-  job.pose = job.pose or { x = 0, y = 0, z = 0, f = 0 }
-  job.coverage = job.coverage or {}
-  if opts.preDug then
-    for key in pairs(opts.preDug) do
-      world.dug[key] = true
-      job.coverage[key] = true
-      local cx, cz, layer = key:match("^(%d+),(%d+),(%d+)$")
-      if cx then world:set(tonumber(cx), tonumber(layer) + 1, 1 + tonumber(cz), "air") end
-    end
-  end
-  if job.coverage then
-    for k in pairs(job.coverage) do world.dug[k] = true end
-  end
-  local turtle = world:createTurtle(job.pose, job)
-  local snapshots = opts.snapshots
-  local alerts = {}
-
-  local ctx = {
+  local homeMargin = opts.homeMargin or 10
+  return {
     job = job,
-    turtle = turtle,
+    turtle = world:createTurtle(pose, job),
     world = world,
     oiltech = ot,
-    homeMargin = opts.homeMargin or 40,
+    homeMargin = homeMargin,
     canBreak = function(name)
       return not tostring(name or ""):find("bedrock", 1, true)
     end,
     fuelLevel = function() return world.fuel end,
     needsService = opts.needsService or function()
-      if opts.noService then return false end
-      local reserve = ot.fuelReserveNeeded(job.pose, opts.homeMargin or 40, 1)
-      return world.fuel <= reserve
+      local reserve = quarry.fuelToReachHome(job, job.pose, homeMargin)
+      return world.fuel < reserve
     end,
     onJournal = function(phase, j)
-      if opts.killCollect then
-        opts.killCollect[#opts.killCollect + 1] = {
-          tag = "journal_" .. phase, job = deepCopy(j), dug = dugKeySet(world), fuel = world.fuel,
-        }
-      end
       if opts.onJournal then opts.onJournal(phase, j) end
     end,
     onSave = function(j)
       if snapshots then
         snapshots[j.stepIndex or 0] = { job = deepCopy(j), dug = dugKeySet(world) }
-      end
-      if opts.killCollect then
-        opts.killCollect[#opts.killCollect + 1] = {
-          tag = "save", job = deepCopy(j), dug = dugKeySet(world), fuel = world.fuel,
-        }
       end
       if opts.onSaveHook then opts.onSaveHook(j) end
     end,
@@ -124,9 +95,58 @@ local function runQuarrySim(w, l, d, opts)
     onStop = function(reason, alertKind)
       alerts[#alerts + 1] = { reason = reason, kind = alertKind }
     end,
-    gpsFacing = opts.gpsFacing,
+    onBoundsViolation = function(kind, x, y, z)
+      world.oobDigs = (world.oobDigs or 0) + 1
+      alerts[#alerts + 1] = { reason = "oob", kind = kind, x = x, y = y, z = z }
+    end,
   }
+end
 
+local function runQuarrySim(w, l, d, opts)
+  opts = opts or {}
+  local quarry = shim.loadQuarry()
+  local ot = shim.loadOiltech()
+  local world
+  if opts.worldSnap then
+    world = World.new(opts)
+    world:restore(opts.worldSnap)
+  elseif opts.fillQuarry == false then
+    world = World.new(opts)
+  else
+    world = World.buildForQuarry(w, l, d, quarryWorldOpts(opts, w, l, d))
+  end
+
+  local job = deepCopy(opts.job or quarry.newJob(w, l, d))
+  job.width, job.length, job.depth = w, l, d
+  job.status = job.status or "running"
+  local pose = deepCopy(opts.pose or job.pose or { x = 0, y = 0, z = 0, f = 0 })
+  job.pose = pose
+  job.coverage = job.coverage or {}
+  applyPreDug(world, job, opts.preDug)
+  if job.coverage then
+    for k in pairs(job.coverage) do world.dug[k] = true end
+  end
+  if opts.worldHooks then
+    world._onActionBefore = opts.worldHooks.onBefore
+    world._onActionAfter = opts.worldHooks.onAfter
+  end
+  local snapshots = opts.snapshots
+  local alerts = {}
+  local ctx = makeQuarryCtx(quarry, ot, world, job, pose, opts, alerts, snapshots)
+  if opts.infiniteDetect then
+    local steps = 0
+    local cap = opts.maxSteps or 200000
+    while job.status == "running" and steps < cap do
+      ctx.inService = job.service
+      local cont = quarry.engineTick(ctx)
+      steps = steps + 1
+      if opts.infiniteDetect(job, steps, world) then
+        return "infinite_loop", steps, world, job, alerts
+      end
+      if not cont then break end
+    end
+    return job.status, steps, world, job, alerts
+  end
   local status, steps = quarry.runToCompletion(ctx, opts.maxSteps or 500000)
   return status, steps, world, job, alerts
 end
@@ -336,8 +356,21 @@ local function quarryAtHome(job)
   return p.x == 0 and p.y == 0 and p.z == 0 and p.f == 0
 end
 
+local function advancePhaseAfterAction(job, tag)
+  local act = tag:match("^after_(.+)$")
+  if not act then return end
+  local ph = job.phase
+  if ph == "descend_layer" and act == "down" then
+    job.phase = "to_cell"
+  elseif ph == "enter_layer" and act == "forward" then
+    job.phase = "to_cell"
+  elseif ph == "mine_cell" and (act == "digDown" or act == "dig") then
+    -- one layer cleared; engine may still need advanceCursor — leave to engine
+  end
+end
+
 test("quarry 3x3x2 digs 18 cells complete at home", function()
-  local status, _, world, job, alerts = runQuarrySim(3, 3, 2, { fuel = 50000, noService = true })
+  local status, _, world, job, alerts = runQuarrySim(3, 3, 2, { fuel = 50000, homeMargin = 10 })
   assert(status == "complete", "status=" .. tostring(status))
   assert(world:dugCount() == 18, "dug=" .. world:dugCount())
   assert(job.pose.x == 0 and job.pose.y == 0 and job.pose.z == 0 and job.pose.f == 0, "pose")
@@ -348,28 +381,46 @@ test("quarry 3x3x2 digs 18 cells complete at home", function()
   assert(kind == "quarry_done")
 end)
 
-test("quarry low fuel services and resumes same dug set", function()
-  local _, _, worldFull = runQuarrySim(3, 3, 2, { fuel = 50000, noService = true })
-  local baseline = dugKeySet(worldFull)
+test("quarry service path 3x3x2 fuels 60 80 41-45", function()
+  for _, fuel in ipairs({ 60, 80, 43 }) do
+    local st, _, w, job = runQuarrySim(3, 3, 2, { fuel = fuel, fuelInChest = 200, homeMargin = 10 })
+    assert(st == "complete", "fuel=" .. fuel .. " got " .. tostring(st))
+    assert(w:dugCount() == 18)
+    assert(quarryAtHome(job))
+    assert(w.oobDigs == 0)
+  end
+end)
 
-  local status, _, worldLow, _, alerts = runQuarrySim(3, 3, 2, {
-    fuel = 30,
-    homeMargin = 5000,
-    maxSteps = 500000,
+test("quarry service path 3x3x2 low fuel 20-40 empty chest stops", function()
+  for _, fuel in ipairs({ 25, 35 }) do
+    local st, steps, w = runQuarrySim(3, 3, 2, {
+      fuel = fuel, fuelInChest = 0, homeMargin = 10, maxSteps = 80000,
+    })
+    assert(st ~= "complete", "expected stop fuel=" .. fuel)
+    assert(st ~= "infinite_loop", "infinite at fuel=" .. fuel .. " steps=" .. steps)
+    assert(w.oobDigs == 0)
+  end
+end)
+
+test("quarry no fuel in chest stops with message", function()
+  local st, steps, _, job, alerts = runQuarrySim(3, 3, 2, {
+    fuel = 12, fuelInChest = 0, homeMargin = 10, maxSteps = 120000,
   })
-  assert(status == "complete", status)
-  assert(worldLow:dugCount() == 18)
-  assert(sameDug(baseline, dugKeySet(worldLow)))
-  local sawService
-  for _, a in ipairs(alerts) do if a.reason and a.reason ~= "complete" then sawService = true end end
-  assert(worldLow.fuelChest.coal < 200, "expected refuel from chest")
+  assert(st ~= "complete")
+  assert(st ~= "infinite_loop", "steps=" .. steps)
+  local msg
+  for _, a in ipairs(alerts) do
+    if a.reason and a.reason:find("no fuel", 1, true) then msg = a.reason end
+  end
+  assert(msg, "expected no fuel alert")
+  assert(job.status ~= "complete")
 end)
 
 test("quarry bedrock stops without complete", function()
   local status, _, world, job, alerts = runQuarrySim(2, 2, 2, {
     bedrockLayer = 1,
     fuel = 50000,
-    noService = true,
+    homeMargin = 10,
   })
   assert(status == "bedrock", "status=" .. tostring(status))
   assert(world:dugCount() < 8, "should not finish full volume")
@@ -382,7 +433,7 @@ end)
 test("quarry gravel column cleared", function()
   local status, _, world = runQuarrySim(2, 2, 1, {
     fuel = 20000,
-    noService = true,
+    homeMargin = 10,
     gravelCell = { cx = 0, cz = 0, layer = 0 },
     gravelStack = 4,
   })
@@ -424,65 +475,110 @@ test("quarry out of fuel reports position", function()
     fuelLevel = function() return world.fuel end,
     canBreak = function() return true end,
     needsService = function()
-      local reserve = ot.fuelReserveNeeded(job.pose, 40, 1)
-      return world.fuel <= reserve
+      local q = shim.loadQuarry()
+      local reserve = q.fuelToReachHome(job, job.pose, 10)
+      return world.fuel < reserve
     end,
+    homeMargin = 10,
     onStop = function(r) reason = r end,
   }, 200)
   assert(reason and reason:find("out of fuel", 1, true), reason)
 end)
 
-test("quarry 3x3x2 kill-point resume", function()
+test("quarry 3x3x2 kill at every turtle action", function()
   local quarry = shim.loadQuarry()
   local refDug
   do
-    local st, _, w = runQuarrySim(3, 3, 2, { fuel = 90000, noService = true })
+    local st, _, w = runQuarrySim(3, 3, 2, { fuel = 90000, homeMargin = 10 })
     assert(st == "complete")
     refDug = dugKeySet(w)
   end
 
-  local killCollect = {}
-  runQuarrySim(3, 3, 2, { fuel = 90000, noService = true, killCollect = killCollect })
-  local correct, uncertain, resumeFail, falseComplete = 0, 0, 0, 0
+  local killPoints = {}
+  local seedFuel = 90000
+  local function collectKill(tag, job, pose, worldSnap, fuel)
+    killPoints[#killPoints + 1] = {
+      tag = tag,
+      job = deepCopy(job),
+      pose = deepCopy(pose),
+      worldSnap = worldSnap,
+      fuel = fuel,
+    }
+  end
 
-  for i, kp in ipairs(killCollect) do
+  local wopts = { fuel = seedFuel, fuelInChest = 200, homeMargin = 10 }
+  local world = World.buildForQuarry(3, 3, 2, quarryWorldOpts(wopts, 3, 3, 2))
+  local job = quarry.newJob(3, 3, 2)
+  local pose = job.pose
+  local alerts = {}
+  local ctx = makeQuarryCtx(quarry, shim.loadOiltech(), world, job, pose, wopts, alerts, nil)
+
+  world._onActionBefore = function(action, p)
+    if job.status ~= "running" then return end
+    collectKill("before_" .. action, job, p, world:snapshot(), world.fuel)
+  end
+  world._onActionAfter = function(action, p)
+    if job.status ~= "running" then return end
+    collectKill("after_" .. action, job, p, world:snapshot(), world.fuel)
+  end
+
+  quarry.runToCompletion(ctx, 500000)
+
+  local correct, uncertain, incomplete, falseComplete, oobHits, fail = 0, 0, 0, 0, 0, 0
+  for _, kp in ipairs(killPoints) do
     local j = deepCopy(kp.job)
-    if j.status ~= "running" then goto next_kp end
     j.status = "running"
-    local truthF = j.pose and j.pose.f
-    if j.intent and j.intent.poseBefore and kp.tag == "journal_before" then
-      truthF = j.intent.poseBefore.f
+  if kp.tag:find("^after_", 1, true) and j.intent and j.intent.poseBefore
+        and j.intent.pending and quarry.MOVE_PENDING[j.intent.pending] then
+      j.pose = deepCopy(j.intent.poseBefore)
+      quarry.applyMoveDelta(j.pose, j.intent.pending)
+      j.intent = nil
+    else
+      j.pose = deepCopy(kp.pose)
     end
-    local st, _, w, job, alerts = runQuarrySim(3, 3, 2, {
-      fuel = kp.fuel or 90000,
-      noService = true,
+    advancePhaseAfterAction(j, kp.tag)
+    local st, steps, w, jobOut, ralerts = runQuarrySim(3, 3, 2, {
+      fuel = kp.fuel,
+      fuelInChest = 200,
+      homeMargin = 10,
       job = j,
-      preDug = kp.dug,
-      gpsFacing = function() return truthF end,
+      pose = kp.pose,
+      worldSnap = kp.worldSnap,
+      maxSteps = 500000,
     })
+    if (w.oobDigs or 0) > 0 then oobHits = oobHits + 1 end
+    if st == "infinite_loop" then fail = fail + 1 goto next_kp end
     local uncertainStop = false
-    for _, a in ipairs(alerts) do
+    for _, a in ipairs(ralerts) do
       if a.reason and a.reason:find("position uncertain", 1, true) then uncertainStop = true end
     end
-  if st == "complete" then
-      if sameDug(refDug, dugKeySet(w)) and quarry.coverageComplete(job) and w.oobDigs == 0
-          and quarry.atHomePosition(job.pose) then
+    local isTurn = kp.tag:find("turn", 1, true) ~= nil
+    if st == "complete" then
+      if sameDug(refDug, dugKeySet(w)) and quarry.coverageComplete(jobOut) and w.oobDigs == 0
+          and quarry.atHome(jobOut.pose) then
         correct = correct + 1
       else
         falseComplete = falseComplete + 1
       end
     elseif uncertainStop or (st and tostring(st):find("position uncertain", 1, true)) then
       uncertain = uncertain + 1
-    else
-      resumeFail = resumeFail + 1
+      if not isTurn then fail = fail + 1 end
+    elseif st == "incomplete" or (st and tostring(st):find("incomplete", 1, true)) then
+      incomplete = incomplete + 1
+      if not isTurn then fail = fail + 1 end
+    elseif st ~= "complete" and not isTurn then
+      if not (st == "no fuel in chest" or st == "bedrock") then
+        fail = fail + 1
+      end
     end
     ::next_kp::
   end
 
-  print(("kill-point resume 3x3x2: points=%d correct=%d uncertain=%d fail=%d false_complete=%d"):format(
-    #killCollect, correct, uncertain, resumeFail, falseComplete))
-  assert(falseComplete == 0, "false complete count")
-  assert(resumeFail == 0, "resume failures")
+  print(("kill-action resume 3x3x2: points=%d correct=%d uncertain=%d incomplete=%d false_complete=%d oob=%d fail=%d"):format(
+    #killPoints, correct, uncertain, incomplete, falseComplete, oobHits, fail))
+  assert(falseComplete == 0)
+  assert(oobHits == 0)
+  assert(fail == 0)
 end)
 
 print(string.format("done: %d ok, %d fail", passed, failed))

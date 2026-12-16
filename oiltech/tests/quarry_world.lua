@@ -101,6 +101,41 @@ function World:dugCount()
   return n
 end
 
+function World:snapshot()
+  local function cp(t)
+    if type(t) ~= "table" then return t end
+    local o = {}
+    for k, v in pairs(t) do o[k] = cp(v) end
+    return o
+  end
+  return {
+    blocks = cp(self.blocks),
+    dug = cp(self.dug),
+    dumped = cp(self.dumped),
+    fuel = self.fuel,
+    maxFuel = self.maxFuel,
+    oobDigs = self.oobDigs,
+    slots = cp(self.slots),
+    selected = self.selected,
+    fuelChest = cp(self.fuelChest),
+    dumpChest = cp(self.dumpChest),
+  }
+end
+
+function World:restore(snap)
+  if not snap then return end
+  self.blocks = snap.blocks
+  self.dug = snap.dug
+  self.dumped = snap.dumped
+  self.fuel = snap.fuel
+  self.maxFuel = snap.maxFuel or self.maxFuel
+  self.oobDigs = snap.oobDigs or 0
+  self.slots = snap.slots
+  self.selected = snap.selected or 1
+  self.fuelChest = snap.fuelChest
+  self.dumpChest = snap.dumpChest or {}
+end
+
 function World:createTurtle(pose, job)
   pose = pose or { x = 0, y = 0, z = 0, f = 0 }
   if pose.f == nil then pose.f = 0 end
@@ -112,6 +147,15 @@ function World:createTurtle(pose, job)
   end
   local function below()
     return pose.x, pose.y + 1, pose.z
+  end
+
+  local function wrap(action, fn)
+    return function(...)
+      if world._onActionBefore then world._onActionBefore(action, pose, ...) end
+      local r = fn(...)
+      if world._onActionAfter then world._onActionAfter(action, pose, r, ...) end
+      return r
+    end
   end
 
   local turtle = {}
@@ -148,8 +192,8 @@ function World:createTurtle(pose, job)
     return true
   end
 
-  function turtle.turnLeft() return true end
-  function turtle.turnRight() return true end
+  turtle.turnLeft = wrap("turnLeft", function() return true end)
+  turtle.turnRight = wrap("turnRight", function() return true end)
 
   function turtle.detect()
     local x, y, z = front()
@@ -174,58 +218,64 @@ function World:createTurtle(pose, job)
     return false
   end
 
-  local function gravitateColumn(x, z, gapY)
-    local writeY = gapY
-    for scanY = gapY + 1, gapY + 48 do
+  local function isFalling(name)
+    if not name then return false end
+    name = tostring(name):lower()
+    return name:find("gravel", 1, true) or name:find("sand", 1, true)
+  end
+
+  local function gravitateColumn(x, z, holeY)
+    local fillY = holeY
+    for scanY = holeY + 48, holeY + 1, -1 do
       local b = world:get(x, scanY, z)
-      if b and not tostring(b):find("bedrock", 1, true) then
+      if b and isFalling(b) and not tostring(b):find("bedrock", 1, true) then
         world:set(x, scanY, z, nil)
-        world:set(x, writeY, z, b)
-        writeY = writeY + 1
+        world:set(x, fillY, z, b)
+        fillY = fillY + 1
       end
     end
   end
 
-  function turtle.dig()
+  turtle.dig = wrap("dig", function()
     local x, y, z = front()
     local b = world:get(x, y, z)
     if b then world:set(x, y, z, nil); gravitateColumn(x, z, y); world.fuel = world.fuel - 1; return true end
     return false
-  end
-  function turtle.digDown()
+  end)
+  turtle.digDown = wrap("digDown", function()
     local x, y, z = below()
     local b = world:get(x, y, z)
     if b then world:set(x, y, z, nil); gravitateColumn(x, z, y); world.fuel = world.fuel - 1; return true end
     return false
-  end
-  function turtle.attack() return true end
+  end)
+  turtle.attack = wrap("attack", function() return true end)
 
-  function turtle.forward()
+  turtle.forward = wrap("forward", function()
     if turtle.detect() then return false end
     world.fuel = world.fuel - 1
     return true
-  end
-  function turtle.back()
+  end)
+  turtle.back = wrap("back", function()
     local d = DIRS[pose.f + 1]
     local nx, nz = pose.x - d[1], pose.z - d[2]
     if world:get(nx, pose.y, nz) then return false end
     world.fuel = world.fuel - 1
     return true
-  end
-  function turtle.up()
+  end)
+  turtle.up = wrap("up", function()
     if world:get(pose.x, pose.y - 1, pose.z) then return false end
     world.fuel = world.fuel - 1
     return true
-  end
-  function turtle.down()
+  end)
+  turtle.down = wrap("down", function()
     if turtle.detectDown() then return false end
     world.fuel = world.fuel - 1
     return true
-  end
+  end)
 
-  function turtle.drop()
+  turtle.drop = wrap("drop", function()
     local x, y, z = front()
-    if world:get(x, y, z) == "chest:dump" or pose.f == 2 then
+    if world:get(x, y, z) == "chest:dump" then
       world.dumped[#world.dumped + 1] = pose.f
       world.dumpChest.items = (world.dumpChest.items or 0) + 1
       local slot = world.selected
@@ -236,9 +286,9 @@ function World:createTurtle(pose, job)
       return true
     end
     return false
-  end
+  end)
 
-  function turtle.suck(limit)
+  turtle.suck = wrap("suck", function(limit)
     local x, y, z = front()
     if world:get(x, y, z) == "chest:fuel" and world.fuelChest.coal > 0 then
       world.fuelChest.coal = world.fuelChest.coal - 1
@@ -249,7 +299,7 @@ function World:createTurtle(pose, job)
       return true
     end
     return false
-  end
+  end)
 
   return turtle, pose
 end

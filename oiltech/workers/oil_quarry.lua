@@ -1,10 +1,10 @@
---[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.3.0 ]]
+--[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.4.0 ]]
 
 local CFG_PATH = "oiltech_quarry.cfg"
 local JOB_PATH = "oiltech_quarry_job.cfg"
 local SUMMARY_PATH = "oiltech_quarry_summary.cfg"
 local EXCLUDE = "exclude.txt"
-local VERSION = "1.3.0"
+local VERSION = "1.4.0"
 local FUEL_SLOT = 16
 local CLI = { ... }
 
@@ -13,7 +13,7 @@ local quarry = dofile("lib/oiltech_quarry.lua")
 
 local cfg = ot.loadCfg(CFG_PATH, {
   width = 16, length = 16, depth = 32,
-  alertReceivers = {}, homeMargin = 40,
+  alertReceivers = {}, homeMargin = 10,
 })
 local STOP = false
 local restricted = { ["minecraft:bedrock"] = true, ["minecraft:barrier"] = true }
@@ -85,11 +85,20 @@ local function buildCtx(job)
     fuelLevel = fuelLevel,
     needsService = function()
       if inventoryFull() then return true end
-      local reserve = ot.fuelReserveNeeded(job.pose, cfg.homeMargin, 1)
-      return fuelLevel() ~= 999999 and fuelLevel() <= reserve
+      if fuelLevel() == 999999 then return false end
+      quarry.burnCarriedFuel(turtle)
+      local reserve = quarry.fuelToReachHome(job, job.pose, cfg.homeMargin)
+      return fuelLevel() < reserve
     end,
-    onSave = function(j) saveJob(j) end,
-    onJournal = function(_, j) saveJob(j) end,
+    onSave = function(j)
+      if not j._dirty then return end
+      j._dirty = nil
+      saveJob(j)
+    end,
+    onJournal = function(_, j) end,
+    onBoundsViolation = function(kind, x, y, z)
+      sendAlert("turtle_stuck", ("Oil quarry: out of bounds %s at %d,%d,%d"):format(kind, x, y, z))
+    end,
     onCellDug = nil,
     onStop = function(reason, alertKind)
       if alertKind then sendAlert(alertKind, "Oil quarry: " .. reason) end
