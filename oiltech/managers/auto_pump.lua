@@ -1,10 +1,10 @@
 --[[
   oiltech/managers/auto_pump.lua  -  Tank threshold pump / refinery control
-  Titan-Version: 1.0.1
+  Titan-Version: 1.0.2
 ]]
 
 local CFG_PATH = "oiltech_auto_pump.cfg"
-local VERSION = "1.0.1"
+local VERSION = "1.0.2"
 local CLI = { ... }
 
 local ot = dofile("lib/oiltech.lua")
@@ -40,7 +40,7 @@ local function defaultRulesIfEmpty()
 end
 
 local function readTank(rule)
-  return ot.readFluidTank(rule.tank, rule.tankKey, { capacity = rule.capacity })
+  return ot.readFluidTank(rule.tank, rule.tankKey, ot.readFluidTankOpts(rule))
 end
 
 local function readPct(rule)
@@ -154,7 +154,10 @@ local function dispatch(args)
     saveCfg()
   elseif cmd == "capacity" and args[2] and args[3] then
     local r = cfg.rules[tonumber(args[2])]
-    if r then r.capacity = tonumber(args[3]); saveCfg() end
+    if r then
+      local cap, err = ot.parseTankCapacity(args[3])
+      if cap then r.capacity = cap; saveCfg() else print(err) end
+    end
   elseif cmd == "remove" and args[2] then
     table.remove(cfg.rules, tonumber(args[2]) or 0)
     saveCfg()

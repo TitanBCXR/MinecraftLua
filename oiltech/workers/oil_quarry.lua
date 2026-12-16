@@ -1,10 +1,10 @@
---[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.2.0 ]]
+--[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.3.0 ]]
 
 local CFG_PATH = "oiltech_quarry.cfg"
 local JOB_PATH = "oiltech_quarry_job.cfg"
 local SUMMARY_PATH = "oiltech_quarry_summary.cfg"
 local EXCLUDE = "exclude.txt"
-local VERSION = "1.2.0"
+local VERSION = "1.3.0"
 local FUEL_SLOT = 16
 local CLI = { ... }
 
@@ -80,17 +80,25 @@ local function buildCtx(job)
     turtle = turtle,
     canBreak = canBreak,
     world = nil,
+    oiltech = ot,
+    homeMargin = cfg.homeMargin,
     fuelLevel = fuelLevel,
     needsService = function()
       if inventoryFull() then return true end
       local reserve = ot.fuelReserveNeeded(job.pose, cfg.homeMargin, 1)
-      return fuelLevel() ~= 999999 and fuelLevel() < reserve
+      return fuelLevel() ~= 999999 and fuelLevel() <= reserve
     end,
     onSave = function(j) saveJob(j) end,
+    onJournal = function(_, j) saveJob(j) end,
     onCellDug = nil,
     onStop = function(reason, alertKind)
       if alertKind then sendAlert(alertKind, "Oil quarry: " .. reason) end
       if reason == "complete" then
+        if not quarry.coverageComplete(job) or not quarry.atHome(job.pose) then
+          print("Quarry stopped: incomplete coverage")
+          saveJob(job)
+          return
+        end
         print("Quarry complete.")
         clearJob()
       elseif reason == "bedrock" then

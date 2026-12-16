@@ -1,13 +1,13 @@
 --[[
   lib/oiltech.lua  -  Oil & Tech suite shared helpers (CC:Tweaked)
-  Titan-Version: 1.0.1
+  Titan-Version: 1.0.2
 
   DEX5 monitor palette, peripheral discovery, fluid/inventory helpers,
   pump hysteresis, rednet alerts, config I/O.
 ]]
 
 local oiltech = {
-  VERSION = "1.0.1",
+  VERSION = "1.0.2",
   PROTO_ALERT = "oiltech_alert",
   PROTO_PUMP = "oiltech_pump",
   PROTO_DASH = "oiltech_dashboard",
@@ -407,6 +407,9 @@ function oiltech.readFluidTank(peripheralName, tankKey, opts)
     end
   else
     local tankCount = tonumber(opts.tankCount) or 0
+    if tankCount <= 0 and type(opts.capacities) == "table" then
+      tankCount = #opts.capacities
+    end
     local maxIdx = tankCount
     for k, entry in pairs(tanks) do
       if type(k) == "number" and k > maxIdx then maxIdx = k end
@@ -539,6 +542,24 @@ end
 --------------------------------------------------------------------------------
 -- Pump hysteresis (true = pump ON / energize)
 --------------------------------------------------------------------------------
+function oiltech.parseTankCapacity(raw)
+  local n = tonumber(raw)
+  if n == nil or n ~= n or n <= 0 then
+    return nil, "capacity must be a positive number"
+  end
+  return n
+end
+
+function oiltech.readFluidTankOpts(ruleOrTank)
+  local o = {}
+  if type(ruleOrTank) == "table" then
+    o.capacity = ruleOrTank.capacity
+    o.tankCount = ruleOrTank.tankCount
+    o.capacities = ruleOrTank.capacities
+  end
+  return o
+end
+
 function oiltech.parsePercentInput(raw)
   local n = tonumber(raw)
   if n == nil or n ~= n or n < 0 or n > 100 then

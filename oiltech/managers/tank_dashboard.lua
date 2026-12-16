@@ -1,6 +1,6 @@
 --[[
   oiltech/managers/tank_dashboard.lua  -  Tank + storage monitor board
-  Titan-Version: 1.0.0
+  Titan-Version: 1.0.1
 
   Monitor UI: fluid fill %, flow rate (mB/min), item stock counts, low/high warnings.
   Sends rednet alerts on threshold crossings (oiltech_alert).
@@ -13,7 +13,7 @@
 ]]
 
 local CFG_PATH = "oiltech_tank_dashboard.cfg"
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
 local CLI = { ... }
 
 local ot = nil
@@ -74,7 +74,7 @@ local function getMonitor()
 end
 
 local function tankStatus(tank)
-  return ot.readFluidTank(tank.name, tank.tankKey, { capacity = tank.capacity })
+  return ot.readFluidTank(tank.name, tank.tankKey, ot.readFluidTankOpts(tank))
 end
 
 local function pctBar(w, pct)
@@ -259,7 +259,10 @@ local function dispatch(args)
       if t then t.highPct = tonumber(args[4]) or 90; saveCfg() end
     elseif sub == "capacity" and args[3] and args[4] then
       local t = cfg.tanks[tonumber(args[3])]
-      if t then t.capacity = tonumber(args[4]); saveCfg() end
+      if t then
+        local cap, err = ot.parseTankCapacity(args[4])
+        if cap then t.capacity = cap; saveCfg() else print(err) end
+      end
     else print("tanks list | add | remove | low | high | capacity <n> <mB>") end
   elseif cmd == "items" then
     local sub = (args[2] or "list"):lower()
