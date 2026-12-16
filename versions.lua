@@ -5,11 +5,11 @@
   The console `packages` command shows these names + versions.
   Installers / OTA updates ship this file so devices know what they have.
 
-  Titan-Version: 1.7.37
+  Titan-Version: 1.7.38
 ]]
 
 return {
-  system = "1.7.37",
+  system = "1.7.38",
   packages = {
     ["lib/titan.lua"]      = "1.2.28",
     ["lib/titan_ui.lua"]   = "1.0.0",
@@ -26,7 +26,20 @@ return {
     ["lib/router_hub_ui.lua"]  = "1.4.3",
     ["lib/router_hub_cmd.lua"] = "1.4.3",
     ["install.lua"]        = "1.2.18",
-    ["github_install.lua"] = "1.2.24",
+    ["github_install.lua"] = "1.2.25",
+    ["lib/oiltech.lua"] = "1.0.0",
+    ["oiltech/managers/tank_dashboard.lua"] = "1.0.0",
+    ["oiltech/managers/auto_pump.lua"] = "1.0.0",
+    ["oiltech/managers/request_terminal.lua"] = "1.0.0",
+    ["oiltech/managers/orders_ledger.lua"] = "1.0.0",
+    ["oiltech/managers/alert_receiver.lua"] = "1.0.0",
+    ["oiltech/workers/oil_quarry.lua"] = "1.0.0",
+    ["oiltech_tank_dashboard.lua"] = "1.0.0",
+    ["oiltech_auto_pump.lua"] = "1.0.0",
+    ["oiltech_request_terminal.lua"] = "1.0.0",
+    ["oiltech_orders_ledger.lua"] = "1.0.0",
+    ["oiltech_alert_receiver.lua"] = "1.0.0",
+    ["oiltech_quarry.lua"] = "1.0.0",
     ["pastebin_install.lua"]= "1.2.18",
     ["datacenter.lua"]     = "1.2.14",
     ["admin.lua"]          = "1.5.13",
@@ -68,6 +81,6 @@ return {
     ["web_browser.lua"]    = "1.0.0",
     ["host.lua"]           = "1.2.20",
     ["exclude.txt"]        = "1.0.1",
-    ["versions.lua"]       = "1.7.37",
+    ["versions.lua"]       = "1.7.38",
   },
 }
