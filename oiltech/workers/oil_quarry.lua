@@ -1,10 +1,10 @@
---[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.4.0 ]]
+--[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.5.0 ]]
 
 local CFG_PATH = "oiltech_quarry.cfg"
 local JOB_PATH = "oiltech_quarry_job.cfg"
 local SUMMARY_PATH = "oiltech_quarry_summary.cfg"
 local EXCLUDE = "exclude.txt"
-local VERSION = "1.4.0"
+local VERSION = "1.5.0"
 local FUEL_SLOT = 16
 local CLI = { ... }
 
@@ -16,7 +16,10 @@ local cfg = ot.loadCfg(CFG_PATH, {
   alertReceivers = {}, homeMargin = 10,
 })
 local STOP = false
-local restricted = { ["minecraft:bedrock"] = true, ["minecraft:barrier"] = true }
+local restricted = {
+  ["minecraft:bedrock"] = true, ["minecraft:barrier"] = true,
+  ["chest:fuel"] = true, ["chest:dump"] = true,
+}
 
 local function saveCfg() ot.saveCfg(CFG_PATH, cfg) end
 
@@ -47,7 +50,9 @@ local function sendAlert(kind, msg)
 end
 
 local function saveJob(job)
-  ot.atomicSerializeWrite(JOB_PATH, job)
+  local ok = ot.atomicSerializeWrite(JOB_PATH, job)
+  if _G.OILTECH_QUARRY_ON_SAVE then _G.OILTECH_QUARRY_ON_SAVE(job, ok) end
+  return ok
 end
 
 local function loadJob()
@@ -79,7 +84,7 @@ local function buildCtx(job)
     job = job,
     turtle = turtle,
     canBreak = canBreak,
-    world = nil,
+    world = _G.OILTECH_QUARRY_WORLD,
     oiltech = ot,
     homeMargin = cfg.homeMargin,
     fuelLevel = fuelLevel,
@@ -90,16 +95,21 @@ local function buildCtx(job)
       local reserve = quarry.fuelToReachHome(job, job.pose, cfg.homeMargin)
       return fuelLevel() < reserve
     end,
-    onSave = function(j)
-      if not j._dirty then return end
-      j._dirty = nil
-      saveJob(j)
+    onSave = function(j) return saveJob(j) ~= false end,
+    onJournal = function(when, j)
+      if when == "before" then
+        saveJob(j)
+      elseif when == "after" then
+        saveJob(j)
+      end
     end,
-    onJournal = function(_, j) end,
     onBoundsViolation = function(kind, x, y, z)
       sendAlert("turtle_stuck", ("Oil quarry: out of bounds %s at %d,%d,%d"):format(kind, x, y, z))
     end,
-    onCellDug = nil,
+    onCellDug = function(cx, cz, layer, skipped)
+      if skipped or not _G.OILTECH_QUARRY_WORLD then return end
+      _G.OILTECH_QUARRY_WORLD:markDug(cx, cz, layer, job)
+    end,
     onStop = function(reason, alertKind)
       if alertKind then sendAlert(alertKind, "Oil quarry: " .. reason) end
       if reason == "complete" then
@@ -124,20 +134,34 @@ end
 
 function runQuarryEngine(job, maxSteps)
   local ctx = buildCtx(job)
+  maxSteps = _G.OILTECH_QUARRY_MAX_STEPS or maxSteps or 500000
   return quarry.runToCompletion(ctx, maxSteps)
 end
 
 local function quarryLoop(newJob)
-  local job = newJob or loadJob() or quarry.newJob(cfg.width, cfg.length, cfg.depth)
+  local job = newJob or loadJob()
+  if not job then
+    print("No saved job")
+    return nil, 0
+  end
   job.width = cfg.width
   job.length = cfg.length
   job.depth = cfg.depth
   job.status = "running"
   if not job.pose then job.pose = { x = 0, y = 0, z = 0, f = 0 } end
+  if _G.OILTECH_BIND_POSE then job.pose = _G.OILTECH_BIND_POSE end
+  if (job.cellsDone or 0) == 0 and quarry.atHomePosition(job.pose) and job.phase ~= "enter_layer" then
+    job.phase = "enter_layer"
+  end
+  if job.phase == "descend_layer" and job.pose and job.pose.y > job.layer then
+    job.layer = job.pose.y
+    job.phase = "to_cell"
+  end
   saveJob(job)
   local status, steps = runQuarryEngine(job, 500000)
+  _G.OILTECH_QUARRY_LAST_STATUS = status
   print(("Quarry ended: %s (%d steps)"):format(tostring(status), steps))
-  return status
+  return status, steps
 end
 
 local function dispatch(args)
@@ -163,6 +187,27 @@ local function dispatch(args)
 end
 
 loadExclude()
+
+local _export = {
+  VERSION = VERSION,
+  runQuarryEngine = runQuarryEngine,
+  quarryLoop = quarryLoop,
+  dispatch = dispatch,
+  loadJob = loadJob,
+  saveJob = saveJob,
+  CFG_PATH = CFG_PATH,
+  JOB_PATH = JOB_PATH,
+}
+
+if _G.OILTECH_QUARRY_CLI and #_G.OILTECH_QUARRY_CLI > 0 then
+  CLI = _G.OILTECH_QUARRY_CLI
+end
+
+if _G.OILTECH_QUARRY_EXPORT then
+  if turtle and #CLI > 0 then dispatch(CLI) end
+  return _export
+end
+
 if turtle then
   print("Oil Quarry v" .. VERSION)
   if #CLI > 0 then dispatch(CLI)

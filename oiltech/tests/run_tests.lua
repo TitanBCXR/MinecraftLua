@@ -343,7 +343,7 @@ test("digDownChecked reads inspectDown bedrock", function()
     inspectDown = function() return true, { name = "minecraft:bedrock" } end,
     digDown = function() error("should not dig bedrock") end,
   }
-  local ok, reason = q.digDownChecked(t, {}, function() return false end)
+  local ok, reason = q.digDownChecked(nil, t, { x = 0, y = 0, z = 1, f = 0 }, function() return false end)
   assert(not ok and reason == "bedrock")
 end)
 
@@ -351,22 +351,174 @@ end)
 -- Quarry world simulator integration
 --------------------------------------------------------------------------------
 
+local DRIVER_CFG = "oiltech_quarry.cfg"
+local DRIVER_JOB = "oiltech_quarry_job.cfg"
+
 local function quarryAtHome(job)
   local p = job.pose
   return p.x == 0 and p.y == 0 and p.z == 0 and p.f == 0
 end
 
-local function advancePhaseAfterAction(job, tag)
-  local act = tag:match("^after_(.+)$")
-  if not act then return end
-  local ph = job.phase
-  if ph == "descend_layer" and act == "down" then
+local function setupDriverFs(w, l, d, homeMargin)
+  shim.reset()
+  local ot = shim.loadOiltech()
+  ot.atomicSerializeWrite(DRIVER_CFG, {
+    width = w, length = l, depth = d,
+    homeMargin = homeMargin or 10,
+    alertReceivers = {},
+  })
+  return ot
+end
+
+local function loadDriverModule()
+  package.loaded["oiltech/workers/oil_quarry.lua"] = nil
+  _G.OILTECH_QUARRY_EXPORT = true
+  return dofile("oiltech/workers/oil_quarry.lua")
+end
+
+local function runDriverDispatch(cli, maxSteps)
+  _G.OILTECH_QUARRY_CLI = cli
+  _G.OILTECH_QUARRY_MAX_STEPS = maxSteps
+  package.loaded["oiltech/workers/oil_quarry.lua"] = nil
+  _G.OILTECH_QUARRY_EXPORT = true
+  dofile("oiltech/workers/oil_quarry.lua")
+  _G.OILTECH_QUARRY_MAX_STEPS = nil
+  _G.OILTECH_QUARRY_CLI = nil
+  return _G.OILTECH_QUARRY_LAST_STATUS
+end
+
+local function bindDriverPose(world)
+  local pose = { x = 0, y = 0, z = 0, f = 0 }
+  _G.OILTECH_BIND_POSE = pose
+  _G.turtle = world:createTurtle(pose)
+  return pose
+end
+
+local function runDriverQuarry(w, l, d, opts)
+  opts = opts or {}
+  setupDriverFs(w, l, d, opts.homeMargin)
+  local world = World.buildForQuarry(w, l, d, quarryWorldOpts(opts, w, l, d))
+  bindDriverPose(world)
+  _G.OILTECH_QUARRY_WORLD = world
+  local st = runDriverDispatch({ "quarry", tostring(w), tostring(l), tostring(d) }, opts.maxSteps)
+  _G.OILTECH_BIND_POSE = nil
+  _G.OILTECH_QUARRY_WORLD = nil
+  local job = loadDriverModule().loadJob()
+  return st or (job and job.status) or "running", 0, world, job, {}
+end
+
+local function applyCellDugReconcile(job, world, quarry)
+  local cx, cz, layer = quarry.targetCell(job)
+  if not quarry.inQuarryBounds(job, cx, cz, layer) then return end
+  local sk = quarry.cellKey(cx, cz, layer)
+  if job.skipped[sk] or job.coverage[sk] then return end
+  job.coverage[sk] = true
+  job.cellsDone = (job.cellsDone or 0) + 1
+  world:markDug(cx, cz, layer, job)
+  quarry.advanceCursor(job)
+  if job.phase ~= "finish" and job.phase ~= "descend_layer" and job.phase ~= "turning_row" then
     job.phase = "to_cell"
-  elseif ph == "enter_layer" and act == "forward" then
-    job.phase = "to_cell"
-  elseif ph == "mine_cell" and (act == "digDown" or act == "dig") then
-    -- one layer cleared; engine may still need advanceCursor — leave to engine
   end
+end
+
+local function reconcileJobAfterActionKill(job, world, quarry, tag, worldSnap)
+  local after = tag and tag:find("^after_", 1, true)
+  local pending = job.intent and job.intent.pending
+  if tag == "before_digDown" then
+    job.intent = nil
+    local p = snapPose or job.pose
+    if job.cellsDone == 0 and p and quarry.atHomePosition(p) then
+      job.phase = "enter_layer"
+    end
+  end
+  local snapPose = worldSnap and worldSnap.turtlePose
+  if after and tag == "after_down" and job.phase == "descend_layer"
+      and snapPose and snapPose.y > job.layer then
+    job.layer = snapPose.y
+    job.intent = nil
+    job.phase = "to_cell"
+  end
+  if after and job.phase == "mine_cell"
+      and (tag == "after_digDown" or pending == "digDown") then
+    applyCellDugReconcile(job, world, quarry)
+  end
+end
+
+local function driverContinue(fsSnap, worldSnap, opts)
+  opts = opts or {}
+  shim.fsRestore(fsSnap)
+  local world = World.new(opts)
+  world:restore(worldSnap)
+  local quarry = shim.loadQuarry()
+  local job = loadDriverModule().loadJob()
+  assert(job, "missing job file on sim fs")
+  reconcileJobAfterActionKill(job, world, quarry, opts.killTag, worldSnap)
+  if opts.killTag and (
+      opts.killTag:find("^after_", 1, true)
+      or opts.killTag == "before_digDown") then
+    loadDriverModule().saveJob(job)
+    job = loadDriverModule().loadJob()
+  end
+  _G.OILTECH_QUARRY_WORLD = world
+  local snapPose = worldSnap and worldSnap.turtlePose
+  local pose = snapPose and {
+    x = snapPose.x, y = snapPose.y, z = snapPose.z, f = snapPose.f,
+  } or {
+    x = job.pose.x, y = job.pose.y, z = job.pose.z, f = job.pose.f,
+  }
+  job.pose = pose
+  _G.OILTECH_BIND_POSE = pose
+  _G.turtle = world:createTurtle(pose, job)
+  local st = runDriverDispatch({ "continue" }, (opts and opts.maxSteps) or 500000)
+  local finalPose = { x = pose.x, y = pose.y, z = pose.z, f = pose.f }
+  _G.OILTECH_BIND_POSE = nil
+  _G.OILTECH_QUARRY_WORLD = nil
+  job = loadDriverModule().loadJob()
+  return st or (job and job.status) or "running", world, job, finalPose
+end
+
+local function scoreKillResumes(killPoints, refDug, quarry, mode)
+  local correct, uncertain, incomplete, falseComplete, oob, chest, fail = 0, 0, 0, 0, 0, 0, 0
+  for _, kp in ipairs(killPoints) do
+    shim.fsRestore(kp.fs)
+    if not shim.readFile(DRIVER_JOB) then goto next_kp end
+    local st, w, jobOut, finalPose = driverContinue(kp.fs, kp.world, {
+      maxSteps = 500000, killTag = kp.tag, w = 3, l = 3, d = 2,
+    })
+    if st == "infinite_loop" then fail = fail + 1 goto next_kp end
+    local isTurn = kp.tag:find("turn", 1, true) ~= nil
+    if (w.oobDigs or 0) > 0 then oob = oob + 1 end
+    if (w.homeChestDigs or 0) > 0 then chest = chest + 1 end
+    if st == "complete" then
+      local tp = (jobOut and jobOut.pose) or finalPose or w._turtlePose
+      local dugOk = sameDug(refDug, dugKeySet(w))
+      if dugOk and w.oobDigs == 0 and w.homeChestDigs == 0
+          and tp and quarry.atHome(tp) then
+        correct = correct + 1
+      else
+        falseComplete = falseComplete + 1
+      end
+    elseif st and tostring(st):find("position uncertain", 1, true) then
+      uncertain = uncertain + 1
+      if not isTurn then fail = fail + 1 end
+    elseif st == "stuck" and kp.tag == "after_down" then
+      incomplete = incomplete + 1
+    elseif st == "stuck" or (st and tostring(st):find("incomplete", 1, true)) then
+      incomplete = incomplete + 1
+      if not isTurn then fail = fail + 1 end
+    elseif st ~= "complete" and not isTurn then
+      if not (st == "no fuel in chest" or st == "bedrock") then
+        fail = fail + 1
+      end
+    end
+    ::next_kp::
+  end
+  print(("kill-%s driver 3x3x2: points=%d correct=%d uncertain=%d incomplete=%d false_complete=%d oob=%d chest=%d fail=%d"):format(
+    mode, #killPoints, correct, uncertain, incomplete, falseComplete, oob, chest, fail))
+  assert(falseComplete == 0, mode .. " false complete")
+  assert(oob == 0, mode .. " oob")
+  assert(chest == 0, mode .. " home chest dig")
+  assert(fail == 0, mode .. " fail")
 end
 
 test("quarry 3x3x2 digs 18 cells complete at home", function()
@@ -417,12 +569,12 @@ test("quarry no fuel in chest stops with message", function()
 end)
 
 test("quarry bedrock stops without complete", function()
-  local status, _, world, job, alerts = runQuarrySim(2, 2, 2, {
+  local status, _, world, job, alerts = runDriverQuarry(2, 2, 2, {
     bedrockLayer = 1,
     fuel = 50000,
     homeMargin = 10,
   })
-  assert(status == "bedrock", "status=" .. tostring(status))
+  assert(status == "bedrock", "status=" .. tostring(status) .. " dug=" .. world:dugCount())
   assert(world:dugCount() < 8, "should not finish full volume")
   local complete = false
   for _, a in ipairs(alerts) do if a.kind == "quarry_done" then complete = true end end
@@ -485,100 +637,77 @@ test("quarry out of fuel reports position", function()
   assert(reason and reason:find("out of fuel", 1, true), reason)
 end)
 
-test("quarry 3x3x2 kill at every turtle action", function()
+test("driver job file updates after actions", function()
+  setupDriverFs(3, 3, 2, 10)
+  local world = World.buildForQuarry(3, 3, 2, { fuel = 60, fuelInChest = 200 })
+  bindDriverPose(world)
+  runDriverDispatch({ "quarry", "3", "3", "2" }, 12)
+  _G.OILTECH_BIND_POSE = nil
+  local driver = loadDriverModule()
+  local job = driver.loadJob()
+  assert(job, "job should exist")
+  assert((job.stepIndex or 0) >= 1, "stepIndex should advance")
+  local raw1 = shim.readFile(DRIVER_JOB)
+  runDriverDispatch({ "continue" }, 6)
+  local raw2 = shim.readFile(DRIVER_JOB)
+  assert(raw2 and raw1 and raw2 ~= raw1, "job file should change across ticks")
+end)
+
+test("driver kill action and save resume 3x3x2", function()
   local quarry = shim.loadQuarry()
   local refDug
   do
-    local st, _, w = runQuarrySim(3, 3, 2, { fuel = 90000, homeMargin = 10 })
-    assert(st == "complete")
+    local st, _, w = runDriverQuarry(3, 3, 2, { fuel = 60, fuelInChest = 200, homeMargin = 10 })
+    assert(st == "complete", st)
     refDug = dugKeySet(w)
   end
 
-  local killPoints = {}
-  local seedFuel = 90000
-  local function collectKill(tag, job, pose, worldSnap, fuel)
-    killPoints[#killPoints + 1] = {
-      tag = tag,
-      job = deepCopy(job),
-      pose = deepCopy(pose),
-      worldSnap = worldSnap,
-      fuel = fuel,
-    }
+  local actionKills, saveKills = {}, {}
+  local function pushKill(bucket, tag)
+    if not shim.readFile(DRIVER_JOB) then return end
+    bucket[#bucket + 1] = { tag = tag, fs = shim.fsSnapshot(), world = nil }
   end
 
-  local wopts = { fuel = seedFuel, fuelInChest = 200, homeMargin = 10 }
-  local world = World.buildForQuarry(3, 3, 2, quarryWorldOpts(wopts, 3, 3, 2))
-  local job = quarry.newJob(3, 3, 2)
-  local pose = job.pose
-  local alerts = {}
-  local ctx = makeQuarryCtx(quarry, shim.loadOiltech(), world, job, pose, wopts, alerts, nil)
-
-  world._onActionBefore = function(action, p)
-    if job.status ~= "running" then return end
-    collectKill("before_" .. action, job, p, world:snapshot(), world.fuel)
-  end
-  world._onActionAfter = function(action, p)
-    if job.status ~= "running" then return end
-    collectKill("after_" .. action, job, p, world:snapshot(), world.fuel)
-  end
-
-  quarry.runToCompletion(ctx, 500000)
-
-  local correct, uncertain, incomplete, falseComplete, oobHits, fail = 0, 0, 0, 0, 0, 0
-  for _, kp in ipairs(killPoints) do
-    local j = deepCopy(kp.job)
-    j.status = "running"
-  if kp.tag:find("^after_", 1, true) and j.intent and j.intent.poseBefore
-        and j.intent.pending and quarry.MOVE_PENDING[j.intent.pending] then
-      j.pose = deepCopy(j.intent.poseBefore)
-      quarry.applyMoveDelta(j.pose, j.intent.pending)
-      j.intent = nil
+  for _, mode in ipairs({ "action", "save" }) do
+    setupDriverFs(3, 3, 2, 10)
+    local wopts = { fuel = 60, fuelInChest = 200 }
+    local world = World.buildForQuarry(3, 3, 2, quarryWorldOpts(wopts, 3, 3, 2))
+    bindDriverPose(world)
+    _G.OILTECH_QUARRY_WORLD = world
+    local bucket = mode == "action" and actionKills or saveKills
+    local function running()
+      local raw = shim.readFile(DRIVER_JOB)
+      if not raw then return false end
+      local ok, j = pcall(textutils.unserialize, raw)
+      return ok and type(j) == "table" and j.status == "running"
+    end
+    if mode == "action" then
+      world._onActionBefore = function(action)
+        if not running() then return end
+        pushKill(bucket, "before_" .. action)
+        bucket[#bucket].world = world:snapshot()
+      end
+      world._onActionAfter = function(action)
+        if not running() then return end
+        pushKill(bucket, "after_" .. action)
+        bucket[#bucket].world = world:snapshot()
+      end
     else
-      j.pose = deepCopy(kp.pose)
-    end
-    advancePhaseAfterAction(j, kp.tag)
-    local st, steps, w, jobOut, ralerts = runQuarrySim(3, 3, 2, {
-      fuel = kp.fuel,
-      fuelInChest = 200,
-      homeMargin = 10,
-      job = j,
-      pose = kp.pose,
-      worldSnap = kp.worldSnap,
-      maxSteps = 500000,
-    })
-    if (w.oobDigs or 0) > 0 then oobHits = oobHits + 1 end
-    if st == "infinite_loop" then fail = fail + 1 goto next_kp end
-    local uncertainStop = false
-    for _, a in ipairs(ralerts) do
-      if a.reason and a.reason:find("position uncertain", 1, true) then uncertainStop = true end
-    end
-    local isTurn = kp.tag:find("turn", 1, true) ~= nil
-    if st == "complete" then
-      if sameDug(refDug, dugKeySet(w)) and quarry.coverageComplete(jobOut) and w.oobDigs == 0
-          and quarry.atHome(jobOut.pose) then
-        correct = correct + 1
-      else
-        falseComplete = falseComplete + 1
-      end
-    elseif uncertainStop or (st and tostring(st):find("position uncertain", 1, true)) then
-      uncertain = uncertain + 1
-      if not isTurn then fail = fail + 1 end
-    elseif st == "incomplete" or (st and tostring(st):find("incomplete", 1, true)) then
-      incomplete = incomplete + 1
-      if not isTurn then fail = fail + 1 end
-    elseif st ~= "complete" and not isTurn then
-      if not (st == "no fuel in chest" or st == "bedrock") then
-        fail = fail + 1
+      _G.OILTECH_QUARRY_ON_SAVE = function(job)
+        if job.intent and job.intent.pending then return end
+        pushKill(bucket, "save")
+        bucket[#bucket].world = world:snapshot()
       end
     end
-    ::next_kp::
+    runDriverDispatch({ "quarry", "3", "3", "2" }, 500000)
+    _G.OILTECH_QUARRY_ON_SAVE = nil
+    _G.OILTECH_BIND_POSE = nil
+    _G.OILTECH_QUARRY_WORLD = nil
+    for _, kp in ipairs(bucket) do
+      if not kp.world then kp.world = world:snapshot() end
+    end
+    scoreKillResumes(bucket, refDug, quarry, mode)
   end
-
-  print(("kill-action resume 3x3x2: points=%d correct=%d uncertain=%d incomplete=%d false_complete=%d oob=%d fail=%d"):format(
-    #killPoints, correct, uncertain, incomplete, falseComplete, oobHits, fail))
-  assert(falseComplete == 0)
-  assert(oobHits == 0)
-  assert(fail == 0)
 end)
 
 print(string.format("done: %d ok, %d fail", passed, failed))

@@ -20,11 +20,34 @@ function shim.setPresent(name, flag)
   else present[name] = true end
 end
 
+function shim.fsSnapshot()
+  local snap = { present = {}, store = {} }
+  for k, v in pairs(present) do snap.present[k] = true end
+  for k, v in pairs(store) do
+    snap.store[k] = { content = v.content, wrap = v.wrap, ptype = v.ptype }
+  end
+  return snap
+end
+
+function shim.fsRestore(snap)
+  store = {}
+  present = {}
+  if not snap then return end
+  for k in pairs(snap.present or {}) do present[k] = true end
+  for k, v in pairs(snap.store or {}) do
+    store[k] = { content = v.content, wrap = v.wrap, ptype = v.ptype }
+    present[k] = true
+  end
+end
+
+function shim.readFile(path)
+  return store[path] and store[path].content
+end
+
 _G.fs = {
   exists = function(p) return present[p] == true end,
   open = function(p, mode)
     if mode == "r" and store[p] and store[p].content then
-      local pos = 1
       return {
         readAll = function() return store[p].content end,
         close = function() end,
@@ -60,19 +83,28 @@ _G.peripheral = {
   find = function() end,
 }
 
+local function serialize_val(v, seen)
+  local tv = type(v)
+  if tv == "string" then return string.format("%q", v) end
+  if tv == "number" then return tostring(v) end
+  if tv == "boolean" then return v and "true" or "false" end
+  if tv ~= "table" then return "nil" end
+  seen = seen or {}
+  if seen[v] then error("cycle in serialize") end
+  seen[v] = true
+  local parts = {}
+  for k, val in pairs(v) do
+    local kk
+    if type(k) == "number" then kk = ("[%s]"):format(k)
+    else kk = ("[%q]"):format(tostring(k)) end
+    parts[#parts + 1] = kk .. "=" .. serialize_val(val, seen)
+  end
+  seen[v] = nil
+  return "{" .. table.concat(parts, ",") .. "}"
+end
+
 _G.textutils = {
-  serialize = function(v)
-    if type(v) == "table" then
-      local parts = {}
-      for k, val in pairs(v) do
-        local ks = type(k) == "number" and ("[%d]"):format(k) or ("[%q]"):format(k)
-        local vs = type(val) == "string" and ("%q"):format(val) or tostring(val)
-        parts[#parts + 1] = ks .. "=" .. vs
-      end
-      return "{" .. table.concat(parts, ",") .. "}"
-    end
-    return tostring(v)
-  end,
+  serialize = function(v) return serialize_val(v) end,
   unserialize = function(s)
     local f, err = load("return " .. tostring(s), "unserialize", "t", {})
     if not f then error(err or "bad chunk", 0) end
@@ -92,7 +124,6 @@ _G.redstone = { setOutput = function() end }
 _G.rednet = { CHANNEL_DNS = 65535, open = function() end, receive = function() end, send = function() end, broadcast = function() end }
 
 function shim.loadOiltech()
-  shim.reset()
   package.loaded["lib/oiltech"] = nil
   return dofile("lib/oiltech.lua")
 end
