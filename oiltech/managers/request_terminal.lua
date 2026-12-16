@@ -1,22 +1,13 @@
 --[[
   oiltech/managers/request_terminal.lua  -  Networked inventory request terminal
-  Titan-Version: 1.0.0
-
-  Type e.g. `64 plastic` to pull items from wired inventories into an output chest.
-  Uses inventory.list / pushItems only. Fuzzy match on display names and ids.
-
-  Config: oiltech_request_terminal.cfg
+  Titan-Version: 1.0.1
 ]]
 
 local CFG_PATH = "oiltech_request_terminal.cfg"
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
 
 local ot = dofile("lib/oiltech.lua")
-local defaults = {
-  output = nil,
-  sources = {},
-  maxSlots = 999,
-}
+local defaults = { output = nil, sources = {}, maxSlots = 999 }
 local cfg = ot.loadCfg(CFG_PATH, defaults)
 
 local function saveCfg() ot.saveCfg(CFG_PATH, cfg) end
@@ -27,63 +18,17 @@ local function ensureSources()
     for _, n in ipairs(ot.collectNames(ot.isInventory)) do
       if n ~= cfg.output then cfg.sources[#cfg.sources + 1] = n end
     end
-    if cfg.output == nil and cfg.sources[1] then
-      -- guess: smallest list? skip
-    end
     saveCfg()
   end
 end
 
-local function collectMatches(query)
-  local hits = {}
-  for _, srcName in ipairs(cfg.sources) do
-    local w = ot.wrap(srcName)
-    if w and w.list then
-      local ok, list = pcall(w.list)
-      if ok and type(list) == "table" then
-        for slot, item in pairs(list) do
-          if ot.fuzzyItemMatch(query, item) then
-            hits[#hits + 1] = {
-              src = srcName, slot = slot, name = item.name,
-              display = item.displayName or item.name, count = item.count or 0,
-            }
-          end
-        end
-      end
-    end
-  end
-  return hits
-end
-
 local function fulfill(query, want)
-  want = math.max(1, math.floor(tonumber(want) or 1))
-  if not cfg.output or not ot.isInventory(cfg.output) then
+  local moved, status = ot.fulfillRequest(cfg, query, want)
+  if status == "no output" then
     print("Bind output: output <name|side>")
-    return 0
-  end
-  local out = ot.wrap(cfg.output)
-  local moved = 0
-  local hits = collectMatches(query)
-  if #hits == 0 then
+  elseif status == "no match" then
     print("No match for: " .. query)
-    return 0
-  end
-  table.sort(hits, function(a, b) return (a.count or 0) > (b.count or 0) end)
-  for _, h in ipairs(hits) do
-    if moved >= want then break end
-    local src = ot.wrap(h.src)
-    if src and src.pushItems then
-      local need = want - moved
-      local n = need
-      local ok, result = pcall(function()
-        return src.pushItems(h.slot, cfg.output, n)
-      end)
-      if ok and type(result) == "number" then
-        moved = moved + result
-      end
-    end
-  end
-  if moved < want then
+  elseif status == "partial" then
     print(("Partial fill: %d / %d of %s"):format(moved, want, query))
   else
     print(("Delivered %d x %s"):format(moved, query))
@@ -117,12 +62,10 @@ local function dispatch(args)
     print("<count> <item>  or  request <count> <item>")
     print("output <name> | sources scan | discover")
   elseif cmd == "exit" then return false
+  elseif tonumber(cmd) and args[2] then
+    fulfill(args[2], cmd)
   else
-  if tonumber(cmd) and args[2] then
-      fulfill(args[2], cmd)
-    else
-      fulfill(cmd, 1)
-    end
+    fulfill(cmd, 1)
   end
   return true
 end

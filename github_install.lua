@@ -48,7 +48,7 @@ local KEEP_ALL = {
   "games/managers/casino_atm.lua", "casino_atm.lua",
   "games.lua", "games_catalog.lua", "games_install.lua", "host.lua", "versions.lua",
   "image_loader.lua", "lib/png.lua", "image_remote.lua", "web_browser.lua",
-  "lib/oiltech.lua", "oiltech/README.md",
+  "lib/oiltech.lua", "lib/oiltech_quarry.lua", "oiltech/README.md",
   "oiltech/managers/tank_dashboard.lua", "oiltech/managers/auto_pump.lua",
   "oiltech/managers/request_terminal.lua", "oiltech/managers/orders_ledger.lua",
   "oiltech/managers/alert_receiver.lua", "oiltech/workers/oil_quarry.lua",
@@ -125,7 +125,7 @@ local STORAGE = {
 }
 
 local OIL_SHARED = {
-  "lib/oiltech.lua", "lib/titan.lua", "versions.lua",
+  "lib/oiltech.lua", "lib/oiltech_quarry.lua", "lib/titan.lua", "versions.lua",
   "oiltech/README.md",
 }
 

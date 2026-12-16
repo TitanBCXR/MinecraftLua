@@ -38,6 +38,15 @@ local samples = {}     -- [tankName] = { {t,a}, ... }
 local warnSent = {}    -- [key] = last state
 local running = false
 local paletteOn = false
+local monitorOut = nil
+
+local function cleanupDex5()
+  if paletteOn and monitorOut then
+    ot.restorePalette(monitorOut)
+    paletteOn = false
+    monitorOut = nil
+  end
+end
 
 local function saveCfg() ot.saveCfg(CFG_PATH, cfg) end
 
@@ -60,7 +69,12 @@ end
 local function getMonitor()
   local mon, _ = ot.findMonitor()
   if not mon then return term.current(), false end
+  monitorOut = mon
   return mon, true
+end
+
+local function tankStatus(tank)
+  return ot.readFluidTank(tank.name, tank.tankKey, { capacity = tank.capacity })
 end
 
 local function pctBar(w, pct)
@@ -91,7 +105,7 @@ local function drawBoard()
   local lines = {}
   for _, tank in ipairs(cfg.tanks) do
     if tank.name then
-    local st = ot.readFluidTank(tank.name, tank.tankKey)
+    local st, err = tankStatus(tank)
     local label = tank.label or tank.name
     if st then
       samples[tank.name] = samples[tank.name] or {}
@@ -106,6 +120,11 @@ local function drawBoard()
         level = level,
         text = ("%s %3.0f%% %5.0f/m %s"):format(
           label:sub(1, 12), st.pct, flow, pctBar(tier == "small" and 10 or 16, st.pct)),
+      }
+    elseif err == "capacity_required" then
+      lines[#lines + 1] = {
+        kind = "tank", key = tank.name, level = "low",
+        text = ("%s  SET capacity"):format(label:sub(1, 14)),
       }
     else
       lines[#lines + 1] = {
@@ -156,10 +175,11 @@ end
 
 local function checkAlerts()
   for _, tank in ipairs(cfg.tanks) do
-    local st = ot.readFluidTank(tank.name, tank.tankKey)
+    local st, err = tankStatus(tank)
     local key = "t:" .. tostring(tank.name)
     local state = "ok"
-    if not st then state = "missing"
+    if err == "missing" then state = "missing"
+    elseif not st then state = "config"
     elseif st.pct <= (tonumber(tank.lowPct) or 10) then state = "low"
     elseif st.pct >= (tonumber(tank.highPct) or 90) then state = "high"
     end
@@ -198,8 +218,13 @@ local function runLoop()
   while running do
     drawBoard()
     checkAlerts()
-    sleep(math.max(0.5, tonumber(cfg.pollSecs) or 2))
+    local timer = os.startTimer(math.max(0.5, tonumber(cfg.pollSecs) or 2))
+    repeat
+      local e = { os.pullEvent() }
+      if e[1] == "terminate" then running = false; break end
+    until e[1] == "timer"
   end
+  cleanupDex5()
 end
 
 local function cmdDiscover()
@@ -232,7 +257,10 @@ local function dispatch(args)
     elseif sub == "high" and args[3] and args[4] then
       local t = cfg.tanks[tonumber(args[3])]
       if t then t.highPct = tonumber(args[4]) or 90; saveCfg() end
-    else print("tanks list | add <name> [label] | remove <n> | low <n> <%> | high <n> <%>") end
+    elseif sub == "capacity" and args[3] and args[4] then
+      local t = cfg.tanks[tonumber(args[3])]
+      if t then t.capacity = tonumber(args[4]); saveCfg() end
+    else print("tanks list | add | remove | low | high | capacity <n> <mB>") end
   elseif cmd == "items" then
     local sub = (args[2] or "list"):lower()
     if sub == "list" then
@@ -278,22 +306,21 @@ end
 
 ensureDefaults()
 
-if #CLI > 0 then
-  if CLI[1] == "run" then runLoop() else dispatch(CLI) end
-else
-  print("Oil & Tech Tank Dashboard v" .. VERSION)
-  print("Type help or run")
-  while true do
-    write("dashboard> ")
-    local line = read()
-    if not line then break end
-    local args = {}
-    for w in line:gmatch("%S+") do args[#args + 1] = w end
-    if #args > 0 and not dispatch(args) then break end
+local okMain, errMain = pcall(function()
+  if #CLI > 0 then
+    if CLI[1] == "run" then runLoop() else dispatch(CLI) end
+  else
+    print("Oil & Tech Tank Dashboard v" .. VERSION)
+    print("Type help or run")
+    while true do
+      write("dashboard> ")
+      local line = read()
+      if not line then break end
+      local args = {}
+      for w in line:gmatch("%S+") do args[#args + 1] = w end
+      if #args > 0 and not dispatch(args) then break end
+    end
   end
-end
-
-if paletteOn then
-  local out = select(1, getMonitor())
-  ot.restorePalette(out)
-end
+end)
+cleanupDex5()
+if not okMain then error(errMain, 0) end

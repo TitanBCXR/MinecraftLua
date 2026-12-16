@@ -1,13 +1,10 @@
 --[[
   oiltech/managers/alert_receiver.lua  -  Rednet alert receiver (pocket / computer)
-  Titan-Version: 1.0.0
-
-  Protocol: oiltech_alert — ignores senders not listed in allowedSenders.
-  Config: oiltech_alert_receiver.cfg
+  Titan-Version: 1.0.1
 ]]
 
 local CFG_PATH = "oiltech_alert_receiver.cfg"
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
 
 local ot = dofile("lib/oiltech.lua")
 local cfg = ot.loadCfg(CFG_PATH, {
@@ -21,11 +18,12 @@ local function saveCfg() ot.saveCfg(CFG_PATH, cfg) end
 local function playAlert(kind)
   local sp = peripheral.find("speaker")
   if not sp or not sp.playNote then return end
-  local inst, note = "bit", 18
-  if kind == "tank_high" then inst, note = "bell", 20
-  elseif kind == "turtle_stuck" then inst, note = "bass", 12
+  local inst, pitch = "bit", 18
+  if kind == "tank_high" then inst, pitch = "bell", 20
+  elseif kind == "turtle_stuck" then inst, pitch = "bass", 12
   end
-  pcall(function() sp.playNote(inst, note, cfg.speakerVolume or 1) end)
+  local vol = cfg.speakerVolume or 1
+  pcall(function() sp.playNote(inst, vol, pitch) end)
 end
 
 local function pushHistory(entry)
@@ -66,22 +64,29 @@ end
 
 drawUI(nil)
 local last = nil
+print("Listening (Ctrl+T quit).")
 
-print("Listening (Ctrl+T quit). allow add <id> before run if needed.")
-
-while true do
-  local id, msg, proto = rednet.receive(ot.PROTO_ALERT, 1)
-  if id and proto == ot.PROTO_ALERT and type(msg) == "table" then
-    if ot.isAllowedSender(cfg, id) then
-      last = {
-        kind = msg.kind or "alert",
-        message = msg.message or "?",
-        from = id,
-        label = msg.label or ("#" .. id),
-      }
-      pushHistory(last)
-      playAlert(last.kind)
-      drawUI(last)
+local okListen, listenErr = pcall(function()
+  while true do
+    local id, msg, proto = rednet.receive(ot.PROTO_ALERT, 1)
+    if id and proto == ot.PROTO_ALERT and ot.isAllowedSender(cfg, id) then
+      local parsed = ot.parseAlertMessage(msg)
+      if parsed then
+        last = {
+          kind = parsed.kind,
+          message = parsed.message,
+          from = id,
+          label = parsed.label or ("#" .. id),
+        }
+        pushHistory(last)
+        playAlert(last.kind)
+        drawUI(last)
+      end
     end
   end
+end)
+if not okListen and tostring(listenErr):find("Terminated") then
+  -- Ctrl+T
+elseif not okListen then
+  error(listenErr, 0)
 end

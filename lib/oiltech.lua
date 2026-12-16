@@ -1,13 +1,13 @@
 --[[
   lib/oiltech.lua  -  Oil & Tech suite shared helpers (CC:Tweaked)
-  Titan-Version: 1.0.0
+  Titan-Version: 1.0.1
 
   DEX5 monitor palette, peripheral discovery, fluid/inventory helpers,
   pump hysteresis, rednet alerts, config I/O.
 ]]
 
 local oiltech = {
-  VERSION = "1.0.0",
+  VERSION = "1.0.1",
   PROTO_ALERT = "oiltech_alert",
   PROTO_PUMP = "oiltech_pump",
   PROTO_DASH = "oiltech_dashboard",
@@ -54,9 +54,63 @@ function oiltech.loadCfg(path, defaults)
 end
 
 function oiltech.saveCfg(path, cfg)
-  local f = fs.open(path, "w")
-  if f then f.write(textutils.serialize(cfg)); f.close(); return true end
-  return false
+  return oiltech.atomicSerializeWrite(path, cfg)
+end
+
+--------------------------------------------------------------------------------
+-- Atomic disk I/O
+--------------------------------------------------------------------------------
+function oiltech.atomicSerializeWrite(path, data)
+  local ok, payload = pcall(textutils.serialize, data)
+  if not ok then return false end
+  return oiltech.atomicWrite(path, payload)
+end
+
+function oiltech.atomicWrite(path, content)
+  local tmp = path .. ".tmp"
+  local f = fs.open(tmp, "w")
+  if not f then return false end
+  f.write(content)
+  f.close()
+  if fs.exists(path) then
+    local bak = path .. ".bak"
+    if fs.exists(bak) then fs.delete(bak) end
+    pcall(fs.move, path, bak)
+  end
+  if fs.exists(path) then fs.delete(path) end
+  if not fs.exists(tmp) then return false end
+  fs.move(tmp, path)
+  return fs.exists(path)
+end
+
+function oiltech.atomicLoadSerialized(path)
+  if not fs.exists(path) then return nil end
+  local f = fs.open(path, "r")
+  if not f then return nil end
+  local raw = f.readAll()
+  f.close()
+  local ok, data = pcall(textutils.unserialize, raw)
+  if ok and type(data) ~= nil then return data end
+  local stamp = tostring(oiltech.nowMs())
+  local corrupt = path .. ".corrupt." .. stamp
+  pcall(fs.move, path, corrupt)
+  if fs.exists(path) then pcall(fs.delete, path) end
+  return nil, corrupt
+end
+
+function oiltech.normalizeOrderRow(o)
+  if type(o) ~= "table" then return nil end
+  return {
+    id = tonumber(o.id) or 0,
+    customer = tostring(o.customer or "?"),
+    item = tostring(o.item or "?"),
+    qty = math.max(0, math.floor(tonumber(o.qty) or 0)),
+    price = tonumber(o.price) or 0,
+    paid = not not o.paid,
+    due = tonumber(o.due) or 0,
+    date = tostring(o.date or ""),
+    status = tostring(o.status or "open"),
+  }
 end
 
 --------------------------------------------------------------------------------
@@ -280,17 +334,41 @@ end
 --------------------------------------------------------------------------------
 -- Fluid levels (Create / cccbridge fluid_storage)
 --------------------------------------------------------------------------------
-function oiltech.readFluidTank(peripheralName, tankKey)
-  local w = oiltech.wrap(peripheralName)
+---@param opts table|nil { capacity = number } required mB if getTankCapacity unavailable
+function oiltech.readFluidTank(peripheralName, tankKey, opts)
+  opts = opts or {}
+  if not peripheralName or not peripheral.isPresent(peripheralName) then
+    return nil, "missing"
+  end
+  local w = peripheral.wrap(peripheralName)
   if not w then return nil, "missing" end
-  local amount, capacity = 0, 0
-  local fluidName = nil
 
+  local function capacityFor(idx)
+    idx = idx or 1
+    if w.getTankCapacity then
+      local ok, c = pcall(function() return w.getTankCapacity(idx) end)
+      c = tonumber(c)
+      if ok and c and c > 0 then return c end
+    end
+    local cfgCap = tonumber(opts.capacity)
+    if cfgCap and cfgCap > 0 then return cfgCap end
+    return nil
+  end
+
+  local amount, capacity, fluidName = 0, nil, nil
   local okT, tanks = pcall(function() return w.tanks() end)
-  if okT and type(tanks) == "table" and #tanks > 0 then
+
+  if okT and type(tanks) == "table" then
+    if #tanks == 0 then
+      local cap = capacityFor(tonumber(tankKey) or 1)
+      if not cap then return nil, "capacity_required" end
+      return { amount = 0, capacity = cap, pct = 0, fluid = nil }
+    end
+
+    local matched = 0
     for i, entry in ipairs(tanks) do
-      local use = true
-      if tankKey ~= nil and tankKey ~= "" then
+      local use = (tankKey == nil or tankKey == "")
+      if not use then
         local key = tostring(tankKey)
         if type(entry) == "table" then
           local nm = entry.name or entry.label or tostring(i)
@@ -300,34 +378,36 @@ function oiltech.readFluidTank(peripheralName, tankKey)
         end
       end
       if use then
+        matched = matched + 1
         if type(entry) == "table" then
           amount = amount + (tonumber(entry.amount) or 0)
-          capacity = capacity + (tonumber(entry.capacity) or 0)
           fluidName = fluidName or entry.name or entry.label
-        else
-          local lvl = 0
-          local cap = 0
-          if w.getTankLevel then lvl = tonumber(w.getTankLevel(i)) or 0 end
-          if w.getTankCapacity then cap = tonumber(w.getTankCapacity(i)) or 0 end
-          amount = amount + lvl
-          capacity = capacity + cap
+        elseif w.getTankLevel then
+          amount = amount + (tonumber(w.getTankLevel(i)) or 0)
         end
+        local cap = capacityFor(i)
+        if cap then capacity = (capacity or 0) + cap end
         if tankKey ~= nil and tankKey ~= "" then break end
       end
     end
-  elseif w.getTankLevel and w.getTankCapacity then
+
+    if matched == 0 and tankKey ~= nil and tankKey ~= "" then
+      local cap = capacityFor(tonumber(tankKey) or 1)
+      if not cap then return nil, "capacity_required" end
+      return { amount = 0, capacity = cap, pct = 0, fluid = nil }
+    end
+    if not capacity then return nil, "capacity_required" end
+  elseif w.getTankLevel or w.getTankCapacity then
     local idx = tonumber(tankKey) or 1
-    amount = tonumber(w.getTankLevel(idx)) or 0
-    capacity = tonumber(w.getTankCapacity(idx)) or 0
+    if w.getTankLevel then amount = tonumber(w.getTankLevel(idx)) or 0 end
+    capacity = capacityFor(idx)
+    if not capacity then return nil, "capacity_required" end
   else
     return nil, "no fluid API"
   end
 
-  if capacity <= 0 then capacity = 1 end
   local pct = math.max(0, math.min(100, (amount / capacity) * 100))
-  return {
-    amount = amount, capacity = capacity, pct = pct, fluid = fluidName,
-  }
+  return { amount = amount, capacity = capacity, pct = pct, fluid = fluidName }
 end
 
 function oiltech.pushSample(samples, amount, maxN, now)
@@ -397,14 +477,94 @@ end
 --------------------------------------------------------------------------------
 -- Pump hysteresis (true = pump ON / energize)
 --------------------------------------------------------------------------------
+function oiltech.validatePumpThresholds(onBelow, offAbove)
+  onBelow = tonumber(onBelow) or 20
+  offAbove = tonumber(offAbove) or 60
+  if onBelow >= offAbove then
+    return false, ("pump thresholds invalid: onBelow (%s) must be < offAbove (%s)"):format(
+      tostring(onBelow), tostring(offAbove))
+  end
+  return true, onBelow, offAbove
+end
+
 function oiltech.pumpHysteresis(pct, onBelow, offAbove, latchedOn)
   pct = tonumber(pct) or 0
   onBelow = tonumber(onBelow) or 20
   offAbove = tonumber(offAbove) or 60
-  if onBelow > offAbove then onBelow, offAbove = offAbove, onBelow end
   if pct <= onBelow then return true, true end
   if pct >= offAbove then return false, false end
   return latchedOn == true, latchedOn == true
+end
+
+function oiltech.collectItemMatches(sources, output, query, wrapFn, fuzzyFn)
+  local hits = {}
+  wrapFn = wrapFn or oiltech.wrap
+  fuzzyFn = fuzzyFn or oiltech.fuzzyItemMatch
+  for _, srcName in ipairs(sources or {}) do
+    if srcName ~= output then
+      local w = wrapFn(srcName)
+      if w and w.list then
+        local ok, list = pcall(w.list)
+        if ok and type(list) == "table" then
+          for slot, item in pairs(list) do
+            if fuzzyFn(query, item) then
+              hits[#hits + 1] = { src = srcName, slot = slot, count = item.count or 0 }
+            end
+          end
+        end
+      end
+    end
+  end
+  return hits
+end
+
+function oiltech.fulfillRequest(cfg, query, want)
+  want = math.max(1, math.floor(tonumber(want) or 1))
+  if not cfg.output or not oiltech.isInventory(cfg.output) then
+    return 0, "no output"
+  end
+  local hits = oiltech.collectItemMatches(cfg.sources, cfg.output, query)
+  if #hits == 0 then return 0, "no match" end
+  table.sort(hits, function(a, b) return (a.count or 0) > (b.count or 0) end)
+  local moved = 0
+  for _, h in ipairs(hits) do
+    if moved >= want then break end
+    local src = oiltech.wrap(h.src)
+    moved = moved + oiltech.inventoryPushFromSlot(src, cfg.output, h.slot, want - moved)
+  end
+  return moved, moved < want and "partial" or "ok"
+end
+
+function oiltech.inventoryPushFromSlot(src, toName, fromSlot, limit)
+  if not src or type(src.pushItems) ~= "function" then return 0 end
+  local ok, n = pcall(function() return src.pushItems(toName, fromSlot, limit) end)
+  if ok and type(n) == "number" then return n end
+  return 0
+end
+
+function oiltech.manhattan(pos)
+  pos = pos or {}
+  return math.abs(tonumber(pos.x) or 0) + math.abs(tonumber(pos.y) or 0) + math.abs(tonumber(pos.z) or 0)
+end
+
+function oiltech.fuelReserveNeeded(pos, margin, moveCost)
+  margin = tonumber(margin) or 32
+  moveCost = tonumber(moveCost) or 1
+  return oiltech.manhattan(pos) * moveCost + margin
+end
+
+function oiltech.parseAlertMessage(msg)
+  if type(msg) == "table" then
+    return {
+      kind = tostring(msg.kind or "alert"),
+      message = tostring(msg.message or "?"),
+      label = msg.label and tostring(msg.label) or nil,
+    }
+  end
+  if type(msg) == "string" then
+    return { kind = "alert", message = msg, label = nil }
+  end
+  return nil
 end
 
 --------------------------------------------------------------------------------

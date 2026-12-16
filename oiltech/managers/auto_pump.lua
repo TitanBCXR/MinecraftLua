@@ -1,16 +1,11 @@
 --[[
   oiltech/managers/auto_pump.lua  -  Tank threshold pump / refinery control
-  Titan-Version: 1.0.0
-
-  Hysteresis redstone for pumps: ON below onBelow%, OFF above offAbove%.
-  Per rule: fluid tank peripheral, local redstone face and/or integrator (pcall).
-  Fails safe (outputs OFF) when tank peripheral disappears.
-
-  Config: oiltech_auto_pump.cfg
+  Titan-Version: 1.0.1
 ]]
 
 local CFG_PATH = "oiltech_auto_pump.cfg"
-local VERSION = "1.0.0"
+local VERSION = "1.0.1"
+local CLI = { ... }
 
 local ot = dofile("lib/oiltech.lua")
 local defaults = {
@@ -22,8 +17,13 @@ local defaults = {
 local cfg = ot.loadCfg(CFG_PATH, defaults)
 local STOP = false
 local lastMissingAlert = 0
+local thresholdErrors = {}
 
 local function saveCfg() ot.saveCfg(CFG_PATH, cfg) end
+
+local function cleanup()
+  ot.failSafePumpsOff(cfg.rules)
+end
 
 local function defaultRulesIfEmpty()
   if type(cfg.rules) ~= "table" then cfg.rules = {} end
@@ -31,7 +31,7 @@ local function defaultRulesIfEmpty()
   local fluids = ot.collectNames(ot.isFluidStorage)
   if fluids[1] then
     cfg.rules[1] = {
-      label = "Pump 1", tank = fluids[1], tankKey = nil,
+      label = "Pump 1", tank = fluids[1], tankKey = nil, capacity = nil,
       onBelow = 20, offAbove = 60, latchedOn = false, invert = false,
       rsSide = nil, integrator = nil, integratorSide = "front",
     }
@@ -39,10 +39,15 @@ local function defaultRulesIfEmpty()
   end
 end
 
+local function readTank(rule)
+  return ot.readFluidTank(rule.tank, rule.tankKey, { capacity = rule.capacity })
+end
+
 local function readPct(rule)
-  local st = ot.readFluidTank(rule.tank, rule.tankKey)
-  if not st then return nil end
-  return st.pct
+  local st, err = readTank(rule)
+  if err == "missing" then return nil, "missing" end
+  if not st then return nil, err or "error" end
+  return st.pct, nil
 end
 
 local function applyRule(rule, forceOff)
@@ -50,11 +55,21 @@ local function applyRule(rule, forceOff)
     ot.setPumpOutput(rule, false, rule.invert)
     return
   end
-  local pct = readPct(rule)
+  local pct, err = readPct(rule)
   if pct == nil then
     ot.setPumpOutput(rule, false, rule.invert)
     return
   end
+  local valid, msg = ot.validatePumpThresholds(rule.onBelow, rule.offAbove)
+  if not valid then
+    if not thresholdErrors[rule] then
+      print(msg)
+      thresholdErrors[rule] = true
+    end
+    ot.setPumpOutput(rule, false, rule.invert)
+    return
+  end
+  thresholdErrors[rule] = nil
   local on, latched = ot.pumpHysteresis(pct, rule.onBelow, rule.offAbove, rule.latchedOn)
   rule.latchedOn = latched
   ot.setPumpOutput(rule, on, rule.invert)
@@ -63,8 +78,15 @@ end
 local function tick()
   local anyMissing = false
   for _, rule in ipairs(cfg.rules) do
-    if readPct(rule) == nil then
+    local _, err = readPct(rule)
+    if err == "missing" then
       anyMissing = true
+      applyRule(rule, true)
+    elseif err == "capacity_required" then
+      if not thresholdErrors[rule] then
+        print("Set capacity for " .. tostring(rule.label or rule.tank) .. ": capacity <n> <mB>")
+        thresholdErrors[rule] = true
+      end
       applyRule(rule, true)
     else
       applyRule(rule, false)
@@ -83,8 +105,9 @@ end
 local function statusLine()
   local parts = {}
   for i, r in ipairs(cfg.rules) do
-    local pct = readPct(r)
-    parts[#parts + 1] = ("%s:%s"):format(r.label or i, pct and string.format("%.0f%%", pct) or "LOST")
+    local pct, err = readPct(r)
+    parts[#parts + 1] = ("%s:%s"):format(
+      r.label or i, err == "missing" and "LOST" or (pct and string.format("%.0f%%", pct) or "ERR"))
   end
   return table.concat(parts, "  ")
 end
@@ -94,12 +117,17 @@ local function runLoop()
   STOP = false
   local ticks = 0
   while not STOP do
+    local timer = os.startTimer(math.max(0.25, tonumber(cfg.pollSecs) or 1))
+    repeat
+      local e = { os.pullEvent() }
+      if e[1] == "terminate" then STOP = true; break end
+    until e[1] == "timer"
+    if STOP then break end
     tick()
     ticks = ticks + 1
     if ticks % 10 == 0 then print(statusLine()) end
-    sleep(math.max(0.25, tonumber(cfg.pollSecs) or 1))
   end
-  ot.failSafePumpsOff(cfg.rules)
+  cleanup()
 end
 
 local function dispatch(args)
@@ -110,16 +138,19 @@ local function dispatch(args)
   elseif cmd == "rules" then
     for i, r in ipairs(cfg.rules) do
       print(i .. ") " .. tostring(r.label) .. " tank=" .. tostring(r.tank)
-        .. " on<=" .. tostring(r.onBelow) .. " off>=" .. tostring(r.offAbove))
+        .. " cap=" .. tostring(r.capacity) .. " on<=" .. tostring(r.onBelow) .. " off>=" .. tostring(r.offAbove))
     end
   elseif cmd == "add" and args[2] then
     cfg.rules[#cfg.rules + 1] = {
-      label = args[3] or args[2], tank = args[2],
+      label = args[3] or args[2], tank = args[2], capacity = tonumber(args[6]),
       onBelow = tonumber(args[4]) or 20, offAbove = tonumber(args[5]) or 60,
       latchedOn = false, invert = false,
       rsSide = nil, integrator = nil, integratorSide = "front",
     }
     saveCfg()
+  elseif cmd == "capacity" and args[2] and args[3] then
+    local r = cfg.rules[tonumber(args[2])]
+    if r then r.capacity = tonumber(args[3]); saveCfg() end
   elseif cmd == "remove" and args[2] then
     table.remove(cfg.rules, tonumber(args[2]) or 0)
     saveCfg()
@@ -144,8 +175,8 @@ local function dispatch(args)
   elseif cmd == "receivers" and args[2] == "add" and args[3] then
     cfg.alertReceivers[#cfg.alertReceivers + 1] = tonumber(args[3]); saveCfg()
   elseif cmd == "help" or cmd == "" then
-    print("discover | rules | add <tank> [label] [on] [off] | on/off/rs/integrator/invert <n> ...")
-    print("remove <n> | test <n> on|off | run | autorun on|off | receivers add <id>")
+    print("discover | rules | add <tank> [label] [on] [off] | capacity <n> <mB>")
+    print("on/off/rs/integrator/invert | remove | test | run | autorun on|off")
   elseif cmd == "exit" or cmd == "quit" then
     STOP = true; return false
   else
@@ -156,18 +187,21 @@ end
 
 defaultRulesIfEmpty()
 
-local cli = { ... }
-if cli[1] == "run" or (cli[1] == nil and cfg.autoRun and #cfg.rules > 0) then
-  runLoop()
-else
-  print("Oil & Tech Auto-Pump v" .. VERSION)
-  while not STOP do
-    write("pump> ")
-    local line = read()
-    if not line then break end
-    local args = {}
-    for w in line:gmatch("%S+") do args[#args + 1] = w end
-    if #args > 0 and not dispatch(args) then break end
+local okRun, runErr = pcall(function()
+  if CLI[1] == "run" or (CLI[1] == nil and cfg.autoRun and #cfg.rules > 0) then
+    runLoop()
+  else
+    print("Oil & Tech Auto-Pump v" .. VERSION)
+    while not STOP do
+      write("pump> ")
+      local line = read()
+      if not line then break end
+      local args = {}
+      for w in line:gmatch("%S+") do args[#args + 1] = w end
+      if #args > 0 and not dispatch(args) then break end
+    end
+    cleanup()
   end
-  ot.failSafePumpsOff(cfg.rules)
-end
+end)
+cleanup()
+if not okRun then error(runErr, 0) end
