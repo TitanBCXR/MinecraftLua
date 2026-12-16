@@ -29,7 +29,9 @@ Choose **Oil & Tech** → pick a program (or install the whole submenu role).
 
 **Peripherals:** wired `fluid_storage` tank(s), optional `inventory` for item counts, color monitor.
 
-**Config keys:** `title`, `pollSecs`, `tanks[]` (`name`, `label`, `tankKey`, `lowPct`, `highPct`), `items[]` (`inventory`, `match`, `low`, `high`), `alertReceivers[]`.
+**Config keys:** `title`, `pollSecs`, `tanks[]` (`name`, `label`, `tankKey`, `capacity`, `tankCount`, `capacities[]`, `lowPct`, `highPct`), `items[]` (`inventory`, `match`, `low`, `high`), `alertReceivers[]`.
+
+**Per-tank fluid capacity:** CC:Tweaked `tanks()` can be sparse (empty tanks may be `nil`). Set `capacity` (mB, same for every tank), or `tankCount` plus optional `capacities` (per-index mB array) on each tank entry or pump `rules[]` entry so fill % is correct when `getTankCapacity` is missing.
 
 **Setup:** Run once — auto-discovers tanks. Edit with `tanks add/remove`, `items add`. `receivers add <pocketId>`. `run` draws the board and sends alerts.
 
@@ -37,7 +39,9 @@ Choose **Oil & Tech** → pick a program (or install the whole submenu role).
 
 **Peripherals:** `fluid_storage`, redstone face and/or integrator on wired network.
 
-**Config keys:** `rules[]` (`tank`, `onBelow`, `offAbove`, `latchedOn`, `invert`, `rsSide`, `integrator`, `integratorSide`), `autoRun`, `alertReceivers[]`.
+**Config keys:** `rules[]` (`tank`, `tankKey`, `capacity`, `tankCount`, `capacities[]`, `onBelow`, `offAbove`, `latchedOn`, `invert`, `rsSide`, `integrator`, `integratorSide`), `autoRun`, `alertReceivers[]`.
+
+**Pump/dash capacity:** Each rule may set `capacity` (mB per tank) or `capacities` / `tankCount` for multi-tank peripherals with sparse `tanks()` — required for accurate hysteresis when the API does not report capacity.
 
 **Failsafe:** If the tank peripheral is missing, all pump outputs go **OFF**.
 

@@ -141,9 +141,13 @@ local function dispatch(args)
         .. " cap=" .. tostring(r.capacity) .. " on<=" .. tostring(r.onBelow) .. " off>=" .. tostring(r.offAbove))
     end
   elseif cmd == "add" and args[2] then
+    local onBelow = tonumber(args[4]) or 20
+    local offAbove = tonumber(args[5]) or 60
+    local valid, msg = ot.validatePumpThresholds(onBelow, offAbove)
+    if not valid then print(msg); return true end
     cfg.rules[#cfg.rules + 1] = {
       label = args[3] or args[2], tank = args[2], capacity = tonumber(args[6]),
-      onBelow = tonumber(args[4]) or 20, offAbove = tonumber(args[5]) or 60,
+      onBelow = onBelow, offAbove = offAbove,
       latchedOn = false, invert = false,
       rsSide = nil, integrator = nil, integratorSide = "front",
     }
@@ -155,9 +159,17 @@ local function dispatch(args)
     table.remove(cfg.rules, tonumber(args[2]) or 0)
     saveCfg()
   elseif cmd == "on" and args[2] and args[3] then
-    local r = cfg.rules[tonumber(args[2])]; if r then r.onBelow = tonumber(args[3]); saveCfg() end
+    local r = cfg.rules[tonumber(args[2])]
+    if r then
+      local ok, err = ot.applyPumpThreshold(r, "onBelow", args[3], "offAbove")
+      if ok then saveCfg() else print(err) end
+    end
   elseif cmd == "off" and args[2] and args[3] then
-    local r = cfg.rules[tonumber(args[2])]; if r then r.offAbove = tonumber(args[3]); saveCfg() end
+    local r = cfg.rules[tonumber(args[2])]
+    if r then
+      local ok, err = ot.applyPumpThreshold(r, "offAbove", args[3], "onBelow")
+      if ok then saveCfg() else print(err) end
+    end
   elseif cmd == "rs" and args[2] and args[3] then
     local r = cfg.rules[tonumber(args[2])]; if r then r.rsSide = args[3]:lower(); saveCfg() end
   elseif cmd == "integrator" and args[2] and args[3] then
