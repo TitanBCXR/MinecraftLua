@@ -1,10 +1,10 @@
---[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.5.0 ]]
+--[[ oiltech/workers/oil_quarry.lua  -  Quarry turtle driver  Titan-Version: 1.5.2 ]]
 
 local CFG_PATH = "oiltech_quarry.cfg"
 local JOB_PATH = "oiltech_quarry_job.cfg"
 local SUMMARY_PATH = "oiltech_quarry_summary.cfg"
 local EXCLUDE = "exclude.txt"
-local VERSION = "1.5.0"
+local VERSION = "1.5.2"
 local FUEL_SLOT = 16
 local CLI = { ... }
 
@@ -149,13 +149,14 @@ local function quarryLoop(newJob)
   job.depth = cfg.depth
   job.status = "running"
   if not job.pose then job.pose = { x = 0, y = 0, z = 0, f = 0 } end
-  if _G.OILTECH_BIND_POSE then job.pose = _G.OILTECH_BIND_POSE end
   if (job.cellsDone or 0) == 0 and quarry.atHomePosition(job.pose) and job.phase ~= "enter_layer" then
     job.phase = "enter_layer"
   end
-  if job.phase == "descend_layer" and job.pose and job.pose.y > job.layer then
-    job.layer = job.pose.y
+  if job.phase == "descend_layer" and job.pose and job.pose.y >= job.layer then
     job.phase = "to_cell"
+  end
+  if _G.OILTECH_QUARRY_WORLD and turtle then
+    _G.turtle = _G.OILTECH_QUARRY_WORLD:createTurtle(job.pose, job)
   end
   saveJob(job)
   local status, steps = runQuarryEngine(job, 500000)

@@ -1,6 +1,6 @@
 --[[
   lib/oiltech_quarry.lua  -  Quarry state machine + pose (testable)
-  Titan-Version: 1.4.0
+  Titan-Version: 1.4.2
 ]]
 
 local quarry = {}
@@ -282,6 +282,9 @@ function quarry.journalBefore(ctx, pending)
     poseBefore = quarry.poseSnapshot(job.pose),
     phase = job.phase,
   }
+  if pending == "suck" and ctx.world and ctx.world.fuelChest then
+    job.intent.coalChestBefore = ctx.world.fuelChest.coal or 0
+  end
   if ctx.onJournal then ctx.onJournal("before", job) end
 end
 
@@ -330,6 +333,21 @@ function quarry.resolveJournal(ctx)
 
   if quarry.TURN_PENDING[intent.pending] then
     return false, "position uncertain - re-home the turtle"
+  end
+
+  if intent.pending == "suck" then
+    local coalNow = ctx.world and ctx.world.fuelChest and ctx.world.fuelChest.coal
+    local coalBefore = intent.coalChestBefore
+    if quarry.inventoryHasFuel(ctx.turtle)
+        or (ctx.fuelLevel and ctx.fuelLevel() > intent.fuelBefore)
+        or (coalBefore ~= nil and coalNow ~= nil and coalNow < coalBefore) then
+      job.intent = nil
+      quarry.markDirty(ctx)
+      return true
+    end
+    job.intent = nil
+    quarry.markDirty(ctx)
+    return true
   end
 
   job.intent = nil
@@ -596,11 +614,21 @@ function quarry.dumpBehind(ctx, t, pose)
 end
 
 function quarry.refuelLeft(ctx, t, pose, required)
-  local before = ctx.fuelLevel and ctx.fuelLevel() or 0
+  if required and ctx and ctx.needsService and not ctx.needsService() then
+    return true
+  end
+  local before = ctx and ctx.fuelLevel and ctx.fuelLevel() or 0
   quarry.poseTurnLeft(ctx, t, pose)
   local sucked = false
   for _ = 1, 16 do
-    if t.suck and t.suck(8) then sucked = true end
+    local function trySuck()
+      if not (t.suck and t.suck(8)) then return false end
+      return true
+    end
+    local ok
+    if ctx then ok = quarry.wrapAction(ctx, "suck", trySuck)
+    else ok = trySuck() end
+    if ok then sucked = true end
   end
   local fueled = false
   for slot = 1, 16 do
@@ -609,7 +637,7 @@ function quarry.refuelLeft(ctx, t, pose, required)
   end
   quarry.poseTurnRight(ctx, t, pose)
   quarry.burnCarriedFuel(t)
-  local after = ctx.fuelLevel and ctx.fuelLevel() or 0
+  local after = ctx and ctx.fuelLevel and ctx.fuelLevel() or 0
   if required and after <= before and not sucked and not fueled and not quarry.inventoryHasFuel(t) then
     return false, "no fuel in chest"
   end
@@ -884,7 +912,7 @@ function quarry.engineTick(ctx)
   end
 
   if job.phase == "descend_layer" then
-    if pose.y > job.layer then
+    if pose.y >= job.layer then
       quarry.markDirty(ctx); save(); job.phase = "to_cell"; return true
     end
     local dok, dreason = quarry.digDownChecked(ctx, t, pose, canBreak, job)

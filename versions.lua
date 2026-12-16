@@ -5,11 +5,11 @@
   The console `packages` command shows these names + versions.
   Installers / OTA updates ship this file so devices know what they have.
 
-  Titan-Version: 1.7.38
+  Titan-Version: 1.7.40
 ]]
 
 return {
-  system = "1.7.38",
+  system = "1.7.40",
   packages = {
     ["lib/titan.lua"]      = "1.2.28",
     ["lib/titan_ui.lua"]   = "1.0.0",
@@ -28,13 +28,13 @@ return {
     ["install.lua"]        = "1.2.18",
     ["github_install.lua"] = "1.2.25",
     ["lib/oiltech.lua"] = "1.0.2",
-    ["lib/oiltech_quarry.lua"] = "1.4.0",
+    ["lib/oiltech_quarry.lua"] = "1.4.2",
     ["oiltech/managers/tank_dashboard.lua"] = "1.0.1",
     ["oiltech/managers/auto_pump.lua"] = "1.0.2",
     ["oiltech/managers/request_terminal.lua"] = "1.0.1",
     ["oiltech/managers/orders_ledger.lua"] = "1.0.1",
     ["oiltech/managers/alert_receiver.lua"] = "1.0.1",
-    ["oiltech/workers/oil_quarry.lua"] = "1.5.0",
+    ["oiltech/workers/oil_quarry.lua"] = "1.5.2",
     ["oiltech_tank_dashboard.lua"] = "1.0.0",
     ["oiltech_auto_pump.lua"] = "1.0.0",
     ["oiltech_request_terminal.lua"] = "1.0.0",
