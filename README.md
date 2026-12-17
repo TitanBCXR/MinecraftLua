@@ -30,6 +30,7 @@ A wireless dispatch system for Minecraft's **CC: Tweaked** mod (active packages)
 - **`storage/managers/storage_clutch.lua`** — watch Sophisticated Storage fill % → redstone for a Create clutch (local face or AP Redstone Integrator); auto-starts `run` on boot when bound; persists last RUN/STOP latch across reboots; steampunk brass board (header, pressure gauge, status chips, RS lamp) on color monitor / advanced PC.
 - **`games_install.lua`** — **Games-only** installer (separate from the fleet installer).
 - **`github_install.lua`** — Fleet / Titan role installer (routers, quarry, admin, …).
+- **Oil & Tech** (`oiltech/`) — installer submenu **o**: tank dashboard, auto-pump, request terminal, orders ledger, alert receiver, quarry turtle. See [`oiltech/README.md`](oiltech/README.md).
 - **`lib/titan.lua`** — shared library (protocol, messaging, navigation).
 
 Older packages (hub/bot/poi/miner/…) live under [`archive/`](archive/) and are not in the installer menu.

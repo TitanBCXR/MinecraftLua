@@ -1,6 +1,6 @@
 --[[
   github_install.lua  -  Install the Titan system straight from a GitHub repo
-  Titan-Version: 1.2.24
+  Titan-Version: 1.2.25
 
   Point RAW_BASE at your repo's raw content root, then on each Minecraft device:
 
@@ -48,6 +48,12 @@ local KEEP_ALL = {
   "games/managers/casino_atm.lua", "casino_atm.lua",
   "games.lua", "games_catalog.lua", "games_install.lua", "host.lua", "versions.lua",
   "image_loader.lua", "lib/png.lua", "image_remote.lua", "web_browser.lua",
+  "lib/oiltech.lua", "lib/oiltech_quarry.lua", "oiltech/README.md",
+  "oiltech/managers/tank_dashboard.lua", "oiltech/managers/auto_pump.lua",
+  "oiltech/managers/request_terminal.lua", "oiltech/managers/orders_ledger.lua",
+  "oiltech/managers/alert_receiver.lua", "oiltech/workers/oil_quarry.lua",
+  "oiltech_tank_dashboard.lua", "oiltech_auto_pump.lua", "oiltech_request_terminal.lua",
+  "oiltech_orders_ledger.lua", "oiltech_alert_receiver.lua", "oiltech_quarry.lua",
 }
 
 -- Full suite installed by the Games launcher role (keeps itself + catalog updated).
@@ -118,6 +124,57 @@ local STORAGE = {
   { key = "m", name = "Managers...", submenu = "storage_managers" },
 }
 
+local OIL_SHARED = {
+  "lib/oiltech.lua", "lib/oiltech_quarry.lua", "lib/titan.lua", "versions.lua",
+  "oiltech/README.md",
+}
+
+local function oilRoleFiles(extra)
+  local seen, out = {}, {}
+  local function add(path)
+    if path and not seen[path] then seen[path] = true; out[#out + 1] = path end
+  end
+  for _, p in ipairs(OIL_SHARED) do add(p) end
+  if type(extra) == "table" then
+    for _, p in ipairs(extra) do add(p) end
+  end
+  return out
+end
+
+local OIL_MANAGERS = {
+  { key = "1", name = "Tank & storage dashboard (monitor)", run = "oiltech/managers/tank_dashboard.lua",
+    files = oilRoleFiles({ "oiltech/managers/tank_dashboard.lua", "oiltech_tank_dashboard.lua" }) },
+  { key = "2", name = "Auto-pump control (tank hysteresis)", run = "oiltech/managers/auto_pump.lua",
+    files = oilRoleFiles({ "oiltech/managers/auto_pump.lua", "oiltech_auto_pump.lua" }) },
+  { key = "3", name = "Inventory request terminal", run = "oiltech/managers/request_terminal.lua",
+    files = oilRoleFiles({ "oiltech/managers/request_terminal.lua", "oiltech_request_terminal.lua" }) },
+  { key = "4", name = "Orders & ledger board", run = "oiltech/managers/orders_ledger.lua",
+    files = oilRoleFiles({ "oiltech/managers/orders_ledger.lua", "oiltech_orders_ledger.lua" }) },
+  { key = "5", name = "Alert receiver (pocket / modem)", run = "oiltech/managers/alert_receiver.lua",
+    files = oilRoleFiles({ "oiltech/managers/alert_receiver.lua", "oiltech_alert_receiver.lua" }) },
+}
+
+local OIL_WORKERS = {
+  { key = "1", name = "Oil quarry turtle", run = "oiltech/workers/oil_quarry.lua",
+    files = oilRoleFiles({ "oiltech/workers/oil_quarry.lua", "oiltech_quarry.lua", "exclude.txt" }) },
+}
+
+local OIL_SUITE_FILES = oilRoleFiles({
+  "oiltech/managers/tank_dashboard.lua", "oiltech_tank_dashboard.lua",
+  "oiltech/managers/auto_pump.lua", "oiltech_auto_pump.lua",
+  "oiltech/managers/request_terminal.lua", "oiltech_request_terminal.lua",
+  "oiltech/managers/orders_ledger.lua", "oiltech_orders_ledger.lua",
+  "oiltech/managers/alert_receiver.lua", "oiltech_alert_receiver.lua",
+  "oiltech/workers/oil_quarry.lua", "oiltech_quarry.lua", "exclude.txt",
+})
+
+local OIL = {
+  { key = "w", name = "Workers...", submenu = "oil_workers" },
+  { key = "m", name = "Managers...", submenu = "oil_managers" },
+  { key = "0", name = "Entire Oil & Tech suite", run = nil,
+    files = OIL_SUITE_FILES },
+}
+
 local TOOLS = {
   { key = "1", name = "Image Loader (PNG → monitor)", run = "image_loader.lua",
     files = { "image_loader.lua", "lib/png.lua" } },
@@ -135,6 +192,9 @@ local SUBMENUS = {
   storage = STORAGE,
   storage_workers = STORAGE_WORKERS,
   storage_managers = STORAGE_MANAGERS,
+  oil = OIL,
+  oil_workers = OIL_WORKERS,
+  oil_managers = OIL_MANAGERS,
   tools = TOOLS,
 }
 
@@ -151,6 +211,7 @@ local ROLES = {
               "versions.lua" } },
   { key = "q", name = "Quarry (workers & managers)...", submenu = "quarry" },
   { key = "s", name = "Storage (workers & managers)...", submenu = "storage" },
+  { key = "o", name = "Oil & Tech (tanks, pumps, quarry)...", submenu = "oil" },
   { key = "7", name = "Perimeter sensor (Player Detector gate)", run = "perimeter_sensor.lua",
     files = { "lib/titan.lua", "perimeter_sensor.lua" } },
   { key = "8", name = "Perimeter manager (territory board)", run = "perimeter_manager.lua",
@@ -266,7 +327,7 @@ local TILE_BG = {
   ["i"] = colors.magenta, ["h"] = colors.green, ["9"] = colors.lightGray,
   ["0"] = colors.magenta, -- games launcher in submenu
   ["q"] = colors.brown, ["w"] = colors.brown, ["m"] = colors.orange,
-  ["s"] = colors.orange, ["c"] = colors.yellow,
+  ["s"] = colors.orange, ["o"] = colors.cyan, ["c"] = colors.yellow,
 }
 
 local function fill(x, y, w, h, bg, fg)
@@ -568,7 +629,7 @@ local function pickRole(title, sourceLine)
       title = titles[depth],
       sourceLine = sourceLine,
       subtitle = sourceLine,
-      promptHint = depth == 1 and "What is this device?  (q = Quarry, s = Storage, g = Games)"
+      promptHint = depth == 1 and "What is this device?  (q = Quarry, s = Storage, o = Oil, g = Games)"
         or "Pick an option:",
       backKey = depth > 1 and "b" or nil,
       games = list == GAMES,
@@ -700,8 +761,14 @@ local function runInstaller()
   ["currency_manager.lua"] = "Casino",
   ["games/managers/casino_atm.lua"] = "ATM",
   ["casino_atm.lua"] = "ATM",
-  ["games.lua"] = "Games",
-  ["host.lua"] = "TitanHost",
+    ["games.lua"] = "Games",
+    ["host.lua"] = "TitanHost",
+    ["oiltech/managers/tank_dashboard.lua"] = "OilDashboard",
+    ["oiltech/managers/auto_pump.lua"] = "OilPump",
+    ["oiltech/managers/request_terminal.lua"] = "OilRequest",
+    ["oiltech/managers/orders_ledger.lua"] = "OilOrders",
+    ["oiltech/managers/alert_receiver.lua"] = "OilAlerts",
+    ["oiltech/workers/oil_quarry.lua"] = "OilQuarry",
 }
   local lbl = role.run and LABELS[role.run]
   if lbl and not os.getComputerLabel() then
